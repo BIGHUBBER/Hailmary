@@ -160,7 +160,7 @@ impl Pending {
         });
         // One a draw of an earlier run asked for is made now and kept
         // (`super::used`): its first draw of this run does not wait.
-        let wanted = !self.computes() && super::used::wanted(&self.key, super::blobs::dir().map(|d| d.as_path()));
+        let wanted = !self.computes() && super::used::wanted(&self.key);
         let warming = !wanted
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
@@ -346,7 +346,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         // The next start makes it at the menu and keeps it (`super::used`).
         if !p.computes() {
-            super::used::note(&p.key, super::blobs::dir().map(|d| d.as_path()));
+            super::used::note(&p.key);
         }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
