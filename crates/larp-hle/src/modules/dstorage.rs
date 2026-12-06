@@ -2764,16 +2764,6 @@ mod queue_tests {
     }
 
     #[test]
-    fn default_worker_count_reserves_cores_at_six_or_more() {
-        assert_eq!(default_worker_count(1), 1);
-        assert_eq!(default_worker_count(4), 4);
-        assert_eq!(default_worker_count(5), 5);
-        assert_eq!(default_worker_count(6), 4);
-        assert_eq!(default_worker_count(8), 6);
-        assert_eq!(default_worker_count(16), 14);
-    }
-
-    #[test]
     fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
         let mut lanes = Lanes {
             lanes: HashMap::new(),
@@ -2786,6 +2776,8 @@ mod queue_tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            pending: 0,
+            finished_waiters: 0,
         };
         let req = |source_size: u32, options: u64| Request {
             options,
@@ -2803,8 +2795,7 @@ mod queue_tests {
         lanes.lanes.insert(2, Lane::new(0, 8));
 
         // First large request (> staging) is still allowed when staged == 0.
-        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(req(20 << 20, 0), None));
-        lanes.submit(1);
+        lanes.submit(1, vec![Command::Read(req(20 << 20, 0), None)], false);
         let mut large = lanes.start().expect("first large request allowed");
         assert_eq!(large.lane, 1);
         assert_eq!(lanes.staged, 20 << 20);
@@ -2816,15 +2807,12 @@ mod queue_tests {
 
         // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
         // normal-priority lane 2 wants 4 MiB (fits) -> lane 2 starts instead of HoL blocking.
-        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(req(10 << 20, 0), None));
-        lanes.submit(2);
+        lanes.submit(2, vec![Command::Read(req(10 << 20, 0), None)], false);
         let hold = lanes.start().expect("10 MiB request fits");
         assert_eq!(lanes.staged, 10 << 20);
 
-        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(req(12 << 20, 0), None));
-        lanes.submit(1);
-        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(req(4 << 20, 0), None));
-        lanes.submit(2);
+        lanes.submit(1, vec![Command::Read(req(12 << 20, 0), None)], false);
+        lanes.submit(2, vec![Command::Read(req(4 << 20, 0), None)], false);
 
         let small = lanes.start().expect("smaller lane 2 request bypasses HoL");
         assert_eq!(small.lane, 2);

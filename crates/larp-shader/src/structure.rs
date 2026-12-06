@@ -681,6 +681,7 @@ impl Structured {
             guards: vec![Vec::new(); n],
             reach: vec![Bool::TRUE; n],
             masks: HashMap::new(),
+            mask_at: HashMap::new(),
             paired_masks: Map::default(),
             highs: HashMap::new(),
             active: HashSet::new(),
