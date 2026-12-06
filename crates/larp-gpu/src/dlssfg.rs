@@ -885,6 +885,42 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// At 4×, shifting all three pending deadlines can consume the entire gap
+/// before the next render. Fit them between the first generated frame and the
+/// original title-frame deadline instead.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    if waiting.len() == 3 {
+        let first = start + shift;
+        let last = waiting.back().unwrap().0;
+        let span = last - first;
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / 3;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_anchor_preserves_the_title_deadline() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    assert_eq!(pending.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [at(12), at(18), at(24)]);
+
+    let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    assert_eq!(two_x.front().unwrap().0, at(22));
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -2050,12 +2086,9 @@ fn pacer() {
     let anchor_event = FenceEvent::new();
     let mut presenting = held(&PRESENTING);
     loop {
-        // The first generated picture not yet made: once the card has made
-        // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Waited via kernel fence
-        // event (outside `PRESENTING`); at most a quarter of the title's
-        // frame time is waited for or added, so the title's own picture
-        // stays ahead of its next present.
+        // Wait up to a quarter of the title's frame time for the first
+        // generated picture via kernel fence event (outside `PRESENTING`),
+        // then anchor the waiting deadlines (`anchor_deadlines`).
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2065,10 +2098,7 @@ fn pacer() {
             let most = p.interval / 4;
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
                 let fence = p.fence.clone();
                 let remaining = most.saturating_sub(took);
