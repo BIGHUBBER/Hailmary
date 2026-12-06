@@ -1346,16 +1346,37 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
+            // (`LARP_VIEW_SHAPES=verify`: a record `1` would name by the
+            // ring has its ring view checked against its own.)
+            if super::setnames::mode() == super::setnames::Mode::Verify {
+                super::setnames::check(u64::from(r.generation) << 32 | u64::from(r.i), || view_at(r.i, r.generation));
+            }
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            let got = take_entry(r, true);
+            // A record named by the ring whose slot was taken again: must be
+            // none (`super::setnames`).
+            if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
+                super::setnames::counts::add_now(super::setnames::counts::C::NameGone);
+            }
+            got
         }
         MIP => take_entry(r, true),
         _ => Got::Gone,
     }
+}
+
+/// (`LARP_VIEW_SHAPES`) Whether `view`, a placed buffer view, lies in the
+/// title's graphics heap (per-frame memory, as [`carry`] makes its slot).
+pub(super) fn per_frame(view: &View) -> bool {
+    let Some((start, end)) = range(view) else { return false };
+    with_mine(|m| {
+        m.begin();
+        within(&m.heap, start, end)
+    })
 }
 
 /// The staged view record `r` names, if there is one now; none made. For

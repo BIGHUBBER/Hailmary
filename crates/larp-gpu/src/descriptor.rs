@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod setnames;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod stage;
@@ -640,6 +641,76 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The number of `shape`, whose hash is `h`, if it has one: from the
+/// thread's own list or [`SHAPE_INDEX`], with no lock and none numbered.
+fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
+    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
+        Some(Some((s, n))) if s == shape => Some(*n),
+        _ => None,
+    });
+    known.or_else(|| shape_indexed(shape, h).ok())
+}
+
+/// (`LARP_VIEW_SHAPES`, [`setnames`]; ported from the cnf-extras package)
+/// The record words of `view`, a placed buffer view at `address` (below
+/// [`PLACED_ADDRESS_BITS`]) of shape `shape`: a ring name for a view of
+/// per-frame memory whose shape has no number and was not seen in enough
+/// earlier frames (`1`), else the shape's number and the address as before
+/// (`verify` also gives the ring name beside them, for its binds to check).
+fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) -> Option<[u32; 2]> {
+    use setnames::Mode;
+    use setnames::counts::{C, add};
+    let h = shape_hash(&shape);
+    let known = shape_known(&shape, h);
+    if let Some(n) = known
+        && !(mode == Mode::Verify && setnames::shadow_only(n))
+    {
+        return shape_number(shape).map(|n| placed_words(n, address));
+    }
+    if !stage::per_frame(view) {
+        let n = shape_number(shape)?;
+        if mode == Mode::Verify {
+            setnames::set_shadow_only(n, false);
+        }
+        return Some(placed_words(n, address));
+    }
+    if setnames::recurring(h) {
+        add(C::NamePromoted);
+        let n = shape_number(shape)?;
+        if mode == Mode::Verify {
+            setnames::set_shadow_only(n, false);
+        }
+        return Some(placed_words(n, address));
+    }
+    match mode {
+        Mode::On => {
+            if let Some(name) = setnames::name(view, 0) {
+                add(C::NameMade);
+                return Some(placed_words(setnames::FRAMED_SHAPE, name));
+            }
+            shape_number(shape).map(|n| placed_words(n, address))
+        }
+        Mode::Verify => {
+            let n = shape_number(shape)?;
+            let words = placed_words(n, address);
+            if known.is_none() {
+                setnames::set_shadow_only(n, true);
+            }
+            let old = u64::from(words[1]) << 32 | u64::from(words[0]);
+            if let Some(name) = setnames::name(view, old) {
+                add(C::NameMade);
+                setnames::map(old, name);
+            }
+            Some(words)
+        }
+        Mode::Report | Mode::Off => {
+            add(C::NameWould);
+            shape_number(shape).map(|n| placed_words(n, address))
+        }
+    }
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
@@ -798,11 +869,22 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Whether the record words `i`, `generation` name a view by the ring of
+/// `LARP_VIEW_SHAPES` ([`setnames`]).
+pub(crate) fn is_ring_named(i: u32, generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
+        && setnames::mode() == setnames::Mode::On
+}
+
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if is_ring_named(i, generation) {
+        return setnames::view(bits);
+    }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
@@ -849,9 +931,12 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        // (`LARP_VIEW_SHAPES`: the last number names the ring's views.)
+        let cap = if setnames::mode() == setnames::Mode::Off { SHAPES } else { SHAPES - 1 };
+        if self.shapes >= cap {
             return None;
         }
+        setnames::counts::SHAPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
@@ -943,6 +1028,14 @@ fn words_for(view: View) -> [u32; 2] {
                 && let Some(shape) = shape_number(shape)
             {
                 return mip_words(shape, address);
+            }
+            let mode = setnames::mode();
+            if mode != setnames::Mode::Off
+                && address >> PLACED_ADDRESS_BITS == 0
+                && resource[0] == 1
+                && let Some(words) = named_words(&view, shape, address, mode)
+            {
+                return words;
             }
             if address >> PLACED_ADDRESS_BITS == 0
                 && let Some(shape) = shape_number(shape)
@@ -1536,6 +1629,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
+    if is_ring_named(i, generation) {
+        // (The ring's view holds it: none once its slot is taken again.)
+        return match placed_of(i, generation)? {
+            View::Placed(_, _, desc) => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+            _ => None,
+        };
+    }
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
