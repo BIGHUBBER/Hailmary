@@ -397,3 +397,37 @@ pub(crate) fn say(why: &str) {
         tracing::warn!("  stall: {line}");
     }
 }
+
+/// End-of-run summary lines of this crate (ported from the cnf-extras
+/// package, `stall.rs`): run once at the C runtime's exit, each under
+/// `catch_unwind`.
+static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `f` to the end-of-run summaries; callers add theirs once.
+pub(crate) fn on_exit(f: fn()) {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+    REGISTERED.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a plain function with the C runtime.
+        unsafe { atexit(at_crt_exit) };
+    });
+}
+
+/// Every end-of-run summary of this crate ([`on_exit`]), once a run.
+pub fn exit_summaries() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fns {
+        let _ = std::panic::catch_unwind(f);
+    }
+}
+
+extern "C" fn at_crt_exit() {
+    let _ = std::panic::catch_unwind(exit_summaries);
+}

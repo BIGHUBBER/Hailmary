@@ -13555,6 +13555,7 @@ impl Meter {
             );
             crate::resource::castable_report();
             crate::cardzones::report();
+            crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
