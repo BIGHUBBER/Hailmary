@@ -2181,8 +2181,13 @@ fn create() -> windows::core::Result<Host> {
             )
             .is_ok()
         {
-            let native_16bit = o4.Native16BitShaderOpsSupported.as_bool();
-            tracing::info!(native_16bit, "host device: native 16-bit shader ops");
+            let supported = o4.Native16BitShaderOpsSupported.as_bool();
+            // `LARP_NATIVE_F16=0` keeps the f32 emulation on hardware that has
+            // native 16-bit ops (a switch for comparing pictures; the shader
+            // cache keys follow the flag, so each setting keeps its own).
+            let asked_off = std::env::var("LARP_NATIVE_F16").is_ok_and(|v| v.trim() == "0");
+            let native_16bit = supported && !asked_off;
+            tracing::info!(supported, native_16bit, "host device: native 16-bit shader ops (LARP_NATIVE_F16=0: off)");
             larp_shader::emit::set_host_native16(native_16bit);
         }
         let messages = debug
