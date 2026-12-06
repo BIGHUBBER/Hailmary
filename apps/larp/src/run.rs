@@ -263,6 +263,21 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // (cnf-extras) Panics in our part of a guarded hook named and counted
+    // (`LARP_HOOK_CATCH=report|1`), and the end-of-run summaries.
+    larp_hle::hookguard::start();
+    // (cnf-extras) Last of the hooks in the title's code, so that its byte
+    // checks see what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`). Unset: nothing is changed. Only for
+    // the build the hook tables know; every byte relied on is compared first
+    // and nothing is placed on a difference.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped at its base, `size` bytes, and no
+        // title code runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
