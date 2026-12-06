@@ -27,6 +27,10 @@ pub fn run(cfg: larp_core::Config, jobs: Option<usize>, scan: Vec<PathBuf>) -> R
         Some((dir, _)) => larp_core::config::cache_dir_at(&dir)?,
         None => cfg.cache_subdir("pipelines")?,
     };
+    // As `run` does: the translator stamp is checked (stale translations
+    // pruned) before the first translation here, so the next run finds the
+    // stamp current and keeps what this prewarm made.
+    larp_hle::modules::d3d12x::cache_clean::configure_runtime_dirs(cfg.cache_dir.clone(), cfg.data_dir.clone());
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 

@@ -115,6 +115,9 @@ pub fn prewarm_shader(container: &[u8]) -> Result<bool, String> {
     if CACHE.get().is_none() {
         return Err("shader cache is not configured".to_owned());
     }
+    // Before the first translation, as `pipeline::translate` does: a stale
+    // stamp found later would prune what this scan made.
+    crate::cache_clean::sync_runtime_once();
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate).map(|(_, hit)| hit)
 }
