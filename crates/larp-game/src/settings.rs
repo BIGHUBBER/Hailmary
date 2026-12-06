@@ -59,6 +59,11 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Horizontal first-person FOV in 16:9-equivalent degrees (`larp_hle::firstperson`), 70 to 120.
+    FirstPersonFov,
+    /// Horizontal first-person vehicle FOV in 16:9-equivalent degrees (`larp_hle::firstperson`),
+    /// following `FirstPersonFov` at default, keeping title FOV at 0, or 70 to 120.
+    FirstPersonVehicleFov,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -152,6 +157,8 @@ impl Target {
             ) => Some("off"),
             Target::World(World::TimeScale) => Some("1x"),
             Target::World(_) => Some("none"),
+            Target::FirstPersonFov => Some("title"),
+            Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
         }
     }
 
@@ -174,6 +181,8 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::World(_)
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
             | Target::Language => false,
         }
     }
@@ -659,6 +668,51 @@ pub const SETTINGS: &[Setting] = &[
     world("invincible", "Invincible", "The player takes no damage. The game may end it (death, a switch of character): pick it again.", World::Invincible, SWITCH),
     world("no_ragdoll", "Never fall over", "The player keeps their feet when hit or bumped.", World::NoRagdoll, SWITCH),
     world("infinite_ammo", "Infinite ammo", "The player's weapons never need reloading.", World::InfiniteAmmo, SWITCH),
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal first-person field of view (16:9 equivalent, 70 to 120 in steps of 5). Preserves ADS zoom ratios proportionally. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "first_person_vehicle_fov",
+        page: Page::Picture,
+        label: "First-person vehicle FOV",
+        about: "Horizontal first-person field of view inside vehicles (16:9 equivalent, 70 to 120 in steps of 5, or title default). Follows First-person FOV when left at default. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonVehicleFov,
+        choices: &[
+            c("title", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
+    },
     Setting {
         key: "scaling_mode",
         page: Page::Picture,
