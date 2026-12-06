@@ -1965,7 +1965,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod scoped_copy_tests {
     use super::*;
 
     #[test]
