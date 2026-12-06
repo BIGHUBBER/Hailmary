@@ -431,3 +431,14 @@ pub fn exit_summaries() {
 extern "C" fn at_crt_exit() {
     let _ = std::panic::catch_unwind(exit_summaries);
 }
+
+/// Whether a thread of ours is in one of the layer's own waits now: any slot
+/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`] (a
+/// lock of ours, the card, the line of submissions, a wide refresh, a
+/// pipeline made or waited for, a guard fault's handler). For the title's
+/// watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`; cnf-extras):
+/// relaxed loads of at most [`SLOTS`] words, called once a second.
+pub fn our_wait_open() -> bool {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}

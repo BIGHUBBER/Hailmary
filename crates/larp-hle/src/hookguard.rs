@@ -232,6 +232,7 @@ pub fn exit_summary() {
     }
     tracing::info!("hook guard: summary at exit: {}", text());
     crate::recguard::at_exit();
+    crate::stallfeed::at_exit();
     larp_gpu::exit_summaries();
 }
 

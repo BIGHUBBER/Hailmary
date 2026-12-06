@@ -131,7 +131,7 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
-pub use stall::exit_summaries;
+pub use stall::{exit_summaries, our_wait_open};
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
