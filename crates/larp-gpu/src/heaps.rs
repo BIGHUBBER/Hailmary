@@ -221,6 +221,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     if kind != Kind::Card {
         ram_made(kind as usize); // `crate::memman`
+    } else {
+        crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
