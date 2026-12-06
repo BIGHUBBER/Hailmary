@@ -17,8 +17,9 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Free arenas are re-checked under the lock
-//! before taking a newly made arena, and excess idle arenas are dropped.
+//! made ([`Staging::cut_with`]). An arena made by a thread that another
+//! thread's arena overtook meanwhile is a spare. Idle spares go back
+//! after the load ([`Staging::trim`]).
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -32,8 +33,7 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// Maximum number of idle 16 MiB arenas retained per [`Staging`].
-const MAX_IDLE_ARENAS: usize = 16;
+const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -53,15 +53,32 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
+    usage: Usage,
+}
+
+#[derive(Default)]
+struct Usage {
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    idle_since: Option<u64>,
+}
+
+impl Usage {
+    fn reusable(&self, finished: u64) -> bool {
+        self.waiting == 0 && self.sent_in <= finished
+    }
+
+    fn expired(&mut self, finished: u64, now: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    }
 }
 
 /// A user's arenas.
 pub(crate) struct Staging {
+    // Keep indices stable while queued pieces still refer to them.
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
@@ -94,23 +111,17 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        let need_new = self
-            .current
-            .is_none_or(|i| self.arenas[i].as_ref().is_none_or(|a| a.used + piece > ARENA));
-        if need_new {
+        if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let current = self.current;
-            let free = self.arenas.iter().enumerate().position(|(i, slot)| {
-                Some(i) != current && slot.as_ref().is_some_and(|a| a.waiting == 0 && a.sent_in <= finished)
-            });
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().expect("free slot holds an arena").used = 0;
+            self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
-            self.trim_idle(finished);
-        } else if self.arenas.len() > MAX_IDLE_ARENAS + 1 {
-            self.trim_idle(crate::host::finished());
         }
         Ok(self.cut_current(piece))
     }
@@ -133,22 +144,17 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        if let Ok(piece) = self.cut(len) {
-            return Ok(piece);
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
         }
-        let arena = Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 };
-        let i = match self.arenas.iter().position(Option::is_none) {
-            Some(i) => {
-                self.arenas[i] = Some(arena);
-                i
-            }
-            None => {
-                self.arenas.push(Some(arena));
-                self.arenas.len() - 1
-            }
-        };
-        self.current = Some(i);
         let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            self.current = Some(i);
+        }
         Ok(self.cut_current(piece))
     }
 
@@ -172,34 +178,19 @@ impl Staging {
         }
     }
 
-    /// Drops idle arenas beyond [`MAX_IDLE_ARENAS`], preserving `current`
-    /// and any arena still waiting or in flight, without shifting indices
-    /// of retained arenas.
-    fn trim_idle(&mut self, finished: u64) {
-        let mut idle = 0usize;
-        let current = self.current;
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            let Some(a) = slot else { continue };
-            if Some(i) != current && a.waiting == 0 && a.sent_in <= finished {
-                idle += 1;
-                if idle > MAX_IDLE_ARENAS {
-                    *slot = None;
-                }
-            }
-        }
-        while self.arenas.last().is_some_and(Option::is_none) {
-            self.arenas.pop();
-        }
+    fn has_room(&self, piece: u64) -> bool {
+        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = self.arenas[i].as_mut().expect("current slot holds an arena");
+        let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
         a.used += piece;
-        a.waiting += 1;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
@@ -208,10 +199,24 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(a) = arena.and_then(|i| self.arenas.get_mut(i)).and_then(Option::as_mut) {
-            a.waiting = a.waiting.saturating_sub(1);
-            a.sent_in = a.sent_in.max(number);
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.sent_in = usage.sent_in.max(number);
         }
+    }
+
+    /// Takes spare arenas no upload has used for a while. Keep the current
+    /// arena ready for the next cut. The caller drops the returned buffers
+    /// outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+                released.push(slot.take().unwrap().buffer);
+            }
+        }
+        released
     }
 }
 
@@ -246,4 +251,50 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spare_waits_for_every_piece_and_its_last_submission() {
+        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+        assert!(!usage.expired(12, 0));
+        assert!(!usage.expired(12, IDLE_MS));
+        usage.waiting = 0;
+        usage.sent_in = 14;
+        assert!(!usage.expired(13, 2 * IDLE_MS));
+        let idle_since = 3 * IDLE_MS;
+        assert!(!usage.expired(14, idle_since));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
+        assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        for _ in 1..ARENA / ARENA_PIECE_MOST {
+            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
+            staging.taken(piece.arena, 7);
+        }
+        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        assert_eq!(first.arena, Some(0));
+        assert_eq!(active.arena, Some(1));
+
+        assert!(staging.trim(7, IDLE_MS).is_empty());
+        staging.taken(first.arena, 8);
+        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
+        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
+        let released = staging.trim(8, IDLE_MS * 4);
+        assert_eq!(released.as_slice(), &[first.buffer]);
+        assert!(staging.arenas[0].is_none());
+        staging.taken(active.arena, 9);
+        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        assert_eq!(staging.arenas.len(), 2);
+        assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
 }
