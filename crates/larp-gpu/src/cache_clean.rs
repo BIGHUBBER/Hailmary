@@ -45,34 +45,11 @@ pub(crate) fn sync_runtime_once() {
     });
 }
 
-/// Computes the exact same translator build digest as `shader_cache::build()`.
+/// The translator build digest: `shader_cache::build()` itself, so the stamp
+/// changes exactly when the shader cache's keys do (this branch hashes more
+/// host flags than upstream, e.g. `host_is_amd` and `heap_first_lane`).
 fn translator_digest() -> [u8; 32] {
-    let limit = larp_shader::emit::loop_limit();
-    let mut hash = blake3::Hasher::new();
-    for source in larp_shader::sources()
-        .iter()
-        .copied()
-        .chain([include_str!("shader_cache.rs")])
-    {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(&limit.to_le_bytes());
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    for name in larp_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    *hash.finalize().as_bytes()
+    *crate::shader_cache::build()
 }
 
 fn clean_pipelines_on_upgrade() -> bool {
