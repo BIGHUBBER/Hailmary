@@ -1868,7 +1868,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
-                let mut post_barriers = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
+                let mut post_barriers = [const { std::mem::MaybeUninit::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
                 let mut post_len = 0usize;
                 for g in &pictures.generated {
                     post_barriers[post_len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
@@ -1889,7 +1889,7 @@ pub(crate) fn present(
                 ));
                 post_len += 1;
                 let post_slice =
-                    std::slice::from_raw_parts(post_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), post_len);
+                    std::slice::from_raw_parts(post_barriers.as_ptr().cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>(), post_len);
                 list.ResourceBarrier(post_slice);
                 for b in &mut post_barriers[..post_len] {
                     b.assume_init_drop();
