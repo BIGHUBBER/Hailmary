@@ -643,10 +643,6 @@ mod gpu {
 
     /// [`run`] on the hardware adapter and WARP (those there are), checking
     /// each result with `check(backend, case, result)`.
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
         run_cases_with(shader, cases, None, check);
     }
