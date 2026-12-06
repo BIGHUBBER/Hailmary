@@ -147,6 +147,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Ask for HDR10 output for this run (equivalent to LARP_HDR=1).
+        #[arg(long)]
+        hdr: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -211,11 +214,16 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if matches!(&cli.command, Command::Run { hdr: true, .. }) {
+        // SAFETY: set the process environment before logging, profiling, or
+        // runtime initialization can start worker threads.
+        unsafe { std::env::set_var("LARP_HDR", "1") };
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -257,6 +265,7 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            hdr: _,
             console,
             stream_budget,
             card_budget,
@@ -302,6 +311,22 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn run_hdr_flag_is_opt_in() {
+        let enabled = Cli::try_parse_from(["larp", "run", "game_scarlett_master.exe", "--hdr"])
+            .expect("--hdr should parse");
+        assert!(matches!(enabled.command, Command::Run { hdr: true, .. }));
+
+        let default = Cli::try_parse_from(["larp", "run", "game_scarlett_master.exe"])
+            .expect("run without --hdr should parse");
+        assert!(matches!(default.command, Command::Run { hdr: false, .. }));
+    }
+}
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let game = match &cfg.game_dir {
