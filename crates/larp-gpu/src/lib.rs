@@ -68,6 +68,8 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// Where the process's processor time goes, by function and thread (`LARP_CPU_SAMPLE`).
+mod cpusample;
 pub mod descriptor;
 pub mod device;
 mod draw;
