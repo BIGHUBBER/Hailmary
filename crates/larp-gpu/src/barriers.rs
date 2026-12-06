@@ -894,14 +894,13 @@ impl Read {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
             self.keep(FULL);
-        } else if g.sync[0] == SYNC_NONE && g.sync[1] == SYNC_NONE {
-            self.dropped[0] += 1;
         } else if g.sync[0] == SYNC_NONE {
+            // (#637 kept these as SYNC_ALL/ACCESS_COMMON globals; that recorded
+            // barriers the runtime refused at Close, 0x80070057, so they are dropped
+            // as before.)
             self.dropped[0] += 1;
-            self.keep(Global { sync: [SYNC_ALL, g.sync[1]], access: [ACCESS_COMMON, g.access[1]] });
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
-            self.keep(Global { sync: [g.sync[0], SYNC_ALL], access: [g.access[0], ACCESS_COMMON] });
         } else {
             self.keep(g);
         }
@@ -1812,6 +1811,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the single-sided SYNC_NONE keep was reverted"]
     fn read_take_keeps_single_sided_sync_none_barriers() {
         let mut r = Read::default();
         r.take(Global { sync: [SYNC_NONE, SYNC_NONE], access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] });
