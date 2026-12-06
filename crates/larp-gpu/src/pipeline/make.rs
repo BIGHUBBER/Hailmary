@@ -456,24 +456,40 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         if cull {
             wait_for(p, frame);
-        } else if !p.lasting()
-            && in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace())
-            && let Some(budget) = pipeline_wait_budget()
-        {
-            wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget: draws
-                // with it go on being dropped while it is made, for the
-                // grace at most; then they wait in full (below), so an
-                // unknown one-time draw is not lost for good (#335).
-                let _ = p.dropped_at.compare_exchange(u64::MAX, since_start_ms(), Ordering::Relaxed, Ordering::Relaxed);
-            }
-        } else if waits_for_all() {
-            wait_for(p, frame);
         } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+            let past_grace = !in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace());
+            match budgeted_wait(p.lasting(), p.base.is_some(), past_grace, pipeline_wait_budget()) {
+                BudgetedWait::SkipQuadVariant => {
+                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                    // back to the already-compiled `base` pipeline while workers compile
+                    // this variant in the background. Spend 0 ms of the frame's wait
+                    // budget so normal pipelines keep the full budget.
+                }
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget);
+                    if p.made.get().is_none() {
+                        // This pipeline has now lost a draw to the budget: draws
+                        // with it go on being dropped while it is made, for the
+                        // grace at most; then they wait in full (below), so an
+                        // unknown one-time draw is not lost for good (#335).
+                        let _ = p.dropped_at.compare_exchange(
+                            u64::MAX,
+                            since_start_ms(),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame);
+                    } else {
+                        wait(p, frame);
+                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame);
+                        }
+                    }
+                }
             }
         }
     }
@@ -521,6 +537,26 @@ fn drop_grace() -> u64 {
         }
         grace
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetedWait {
+    SkipQuadVariant,
+    Wait(Duration),
+    DefaultPath,
+}
+
+fn budgeted_wait(
+    lasting: bool,
+    is_quad_variant: bool,
+    dropped_once: bool,
+    budget: Option<Duration>,
+) -> BudgetedWait {
+    match budget {
+        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        _ => BudgetedWait::DefaultPath,
+    }
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -2366,5 +2402,30 @@ mod tests {
         // The second crash's entry, with the strike before it, lists the key.
         let both = format!("{strike}\n{}\n", format_bad_entry(key, fp, "ended the compiler in two runs"));
         assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
+    }
+
+    #[test]
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+        let b = Some(Duration::from_millis(8));
+        // Unset budget always keeps the default path.
+        for lasting in [false, true] {
+            for is_quad in [false, true] {
+                for dropped_once in [false, true] {
+                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None), BudgetedWait::DefaultPath);
+                }
+            }
+        }
+        // Lasting pipelines always keep the default wait path.
+        assert_eq!(budgeted_wait(true, false, false, b), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, b), BudgetedWait::DefaultPath);
+        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
+        assert_eq!(budgeted_wait(false, true, false, b), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, b), BudgetedWait::SkipQuadVariant);
+        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(
+            budgeted_wait(false, false, false, b),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
     }
 }
