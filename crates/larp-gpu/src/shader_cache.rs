@@ -72,10 +72,10 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
-        // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says.
+        // for them then), whether AMD BVH atomic fences are active, whether the
+        // host supports SM 6.2 native 16-bit shader ops, and the switches whose
+        // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`): their
+        // names in `SWITCHES` below see only what the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::host_is_amd()),
@@ -83,6 +83,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::host_native16()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
