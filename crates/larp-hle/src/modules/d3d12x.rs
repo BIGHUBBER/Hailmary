@@ -46,6 +46,7 @@ pub use larp_gpu::pipeline::make::PrewarmReport;
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
+pub use larp_gpu::cache_clean;
 pub use larp_gpu::shader_replace;
 
 /// Initializes the host D3D12 device headlessly (without a window or swap chain).
