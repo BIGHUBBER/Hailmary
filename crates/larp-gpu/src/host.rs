@@ -1155,6 +1155,13 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For the memory line (`crate::shadow::memory_line`): the objects that
+/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
+pub(crate) fn retired_waiting() -> usize {
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline creations and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with
@@ -13487,6 +13494,7 @@ impl Meter {
             );
             crate::resource::castable_report();
             crate::cardzones::report();
+            crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -14141,6 +14149,28 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
+    /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
+            if on_wine() {
+                return None;
+            }
+            let adapter = self.adapter.as_ref()?;
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de {
+                return None;
+            }
+            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
+            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+            let c = ((umd >> 16) & 0xffff) as u32;
+            let d = (umd & 0xffff) as u32;
+            Some((c % 10) * 10_000 + d)
+        })
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

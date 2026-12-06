@@ -20,8 +20,14 @@ struct ScanStats {
 }
 
 pub fn run(cfg: larp_core::Config, jobs: Option<usize>, scan: Vec<PathBuf>) -> Result<()> {
-    let _pipelines = cfg.cache_subdir("pipelines")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The run's folder for compiled pipelines: `LARP_PIPELINE_CACHE_DIR` if
+    // set (no title here, so no settings file to read), else the cache's.
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    let pipelines = match larp_core::config::pipelines_override(env.as_deref(), None) {
+        Some((dir, _)) => larp_core::config::cache_dir_at(&dir)?,
+        None => cfg.cache_subdir("pipelines")?,
+    };
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
     if !scan.is_empty() {
