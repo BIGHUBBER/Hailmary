@@ -303,11 +303,6 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(out, [0xa5; 64]);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn pace_sleep_handles_zero_and_short_duration() {
