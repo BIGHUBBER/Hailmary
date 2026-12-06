@@ -6372,6 +6372,8 @@ impl Host {
         }
     }
 
+    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send when
+    /// needed (overlay shown or diagnostics).
     fn card_clock(&self) -> Option<&'static CardClock> {
         if !crate::overlay::perf::shown() {
             return None;
@@ -10439,7 +10441,12 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated(&self, resource: usize, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        if written && resource != 0 {
+            self.deferred().wrote.entry(resource).or_insert_with(|| copy.clone());
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -13484,6 +13491,11 @@ impl Host {
                 })
                 .flatten();
             // The layer's panel over the frame, if one shows.
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record(self, list, &back, &mut state, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
