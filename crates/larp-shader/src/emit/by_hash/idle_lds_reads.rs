@@ -49,4 +49,8 @@
     0x5dc3b25986622949, // CS_TV_Tiled
     0x5c6224a6bc3a4066, // CS_AlphaTransmissionDepthTileGenerationMip1
     0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25
+    0x6f225b641c5b0708, // TV_Tiled_LocalLights
+    0x6871d6e4b3ac9a10, // CS_TransmissionVolumetrics (fallback)
+    0xa10179ab7eda0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly (fallback)
+    0x926c46bab3b86bd6, // CS_TransmissionVolumetricsSubmerged (fallback)
 ]
