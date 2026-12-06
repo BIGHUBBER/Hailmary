@@ -669,6 +669,24 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On AMD (`super::lower::heap_first_lane`): an index without the non-uniform mark is read
+        // as one value for the wave first, ahead of the clamps below, so the driver makes the
+        // handle from a scalar. Only in pixel programs, where the driver's fault is (a compute
+        // program's indices can differ between lanes, as a console allows: read as one value
+        // they gave other lanes the wrong resource); not in programs lowered in lane pairs,
+        // which take no wave operation in a lane branch; nothing for a constant.
+        let index = if super::lower::heap_first_lane()
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -764,6 +782,13 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.threads.is_some()
+            && self.mesh.is_none()
+            && super::host_is_amd()
+            && self.m.separate_raw_buffer_query_handles()
+        {
+            self.flags |= flags::WAVE_OPS;
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

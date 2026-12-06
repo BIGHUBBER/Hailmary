@@ -428,6 +428,84 @@ impl Module {
         };
         self.push(block, ret, Op::Call(i, args))
     }
+
+    /// AMD's D3D12 compiler (RDNA4) crashes when a compute shader queries a raw buffer's
+    /// size before loading from it, with a heap index read from memory. Give the query its
+    /// own handle through a wave read of each lane's own index, which keeps the descriptor.
+    pub fn separate_raw_buffer_query_handles(&mut self) -> bool {
+        if !self.func_ids.contains_key("dx.op.getDimensions") {
+            return false;
+        }
+        let mut changed = false;
+        for block in 0..self.blocks.len() {
+            if !self.blocks[block]
+                .body
+                .iter()
+                .any(|&i| self.dx_code(i) == Some(72))
+            {
+                continue;
+            }
+            for i in std::mem::take(&mut self.blocks[block].body) {
+                if let Some(handle) = self.raw_buffer_query_handle(block, i) {
+                    let Op::Call(_, args) = &mut self.insts[i as usize].op else {
+                        unreachable!()
+                    };
+                    args[1] = handle;
+                    changed = true;
+                }
+                self.blocks[block].body.push(i);
+            }
+        }
+        changed
+    }
+
+    fn raw_buffer_query_handle(&mut self, block: usize, query: u32) -> Option<V> {
+        let (72, _, &[_, V::Inst(handle), _]) = self.dx_call(query)? else {
+            return None;
+        };
+        let (216, annotate, &[annotate_op, V::Inst(heap), props @ V::Const(p)]) =
+            self.dx_call(handle)?
+        else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[p as usize].1 else {
+            return None;
+        };
+        let [kind, _] = fields.as_slice() else {
+            return None;
+        };
+        if !matches!(self.int_value(V::Const(*kind)), Some(11 | 0x100b)) {
+            return None;
+        }
+        let (218, create, &[create_op, slot @ V::Inst(_), sampler, nonuniform]) =
+            self.dx_call(heap)?
+        else {
+            return None;
+        };
+        let i32t = self.int(32);
+        let lane = V::Func(self.dx_func("waveGetLaneIndex", Attr::ReadOnly, i32t, &[]));
+        let read = V::Func(self.dx_func("waveReadLaneAt.i32", Attr::NoUnwind, i32t, &[i32t, i32t]));
+        let lane_op = self.i32(111);
+        let lane = self.call(block, lane, vec![lane_op]);
+        let read_op = self.i32(117);
+        let slot = self.call(block, read, vec![read_op, slot, lane]);
+        let heap = self.call(
+            block,
+            V::Func(create),
+            vec![create_op, slot, sampler, nonuniform],
+        );
+        Some(self.call(block, V::Func(annotate), vec![annotate_op, heap, props]))
+    }
+
+    fn dx_call(&self, i: u32) -> Option<(i64, u32, &[V])> {
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
+                Some((self.int_value(*args.first()?)?, *f, args))
+            }
+            _ => None,
+        }
+    }
+
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
         let i = self.insts.len() as u32;
