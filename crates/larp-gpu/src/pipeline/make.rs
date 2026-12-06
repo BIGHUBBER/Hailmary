@@ -450,7 +450,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
+        // (`LARP_CULL_FIRST`) The culling chain waits however long its
+        // pipeline takes: a dropped one leaves indirect draws with another
+        // frame's counts (flickering trees and objects).
+        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        if cull {
+            wait_for(p, frame);
+        } else if !p.lasting()
             && in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace())
             && let Some(budget) = pipeline_wait_budget()
         {

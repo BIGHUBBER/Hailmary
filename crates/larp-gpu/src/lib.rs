@@ -105,6 +105,8 @@ mod rt;
 mod sampler;
 pub mod shader_cache;
 pub mod cache_clean;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`).
+mod cullfirst;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
