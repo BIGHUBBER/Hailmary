@@ -247,7 +247,11 @@ pub fn join_edges() -> bool {
 /// its value as this host takes it). Ported from cool_fox 1e316adbe.
 pub fn uniform_loads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("LARP_UNIFORM_LOADS"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UNIFORM_LOADS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 /// The clean-up passes that run over a translated program before it is
