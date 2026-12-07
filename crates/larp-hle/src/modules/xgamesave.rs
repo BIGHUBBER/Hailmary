@@ -698,7 +698,8 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
         let _held = held.unwrap();
         let _ = migrate(&root, "slot", &old);
     }
-    let found = containers(&root);
+    assert!(migrate(&root, "slot", &old).is_some());
+    let found = container_versions(&root);
     let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
     let blobs = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
@@ -706,7 +707,7 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
     assert_eq!(blobs[1].1, b"second");
-    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found.len(), 1);
 }
 
 /// Deletes a container: renamed away (one step), then removed.
