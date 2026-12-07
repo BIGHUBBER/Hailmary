@@ -1177,6 +1177,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: larp_hle::pager::Stre
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            pause: base + p.pause,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
