@@ -191,8 +191,10 @@ impl Pending {
             && !self.computes()
             && self.preload_resident.load(Ordering::Relaxed)
             && preload_resident_enabled();
+        let keep_quad = !prewarming && !self.computes() && self.base.is_some();
         let warming = !wanted
             && !hot
+            && !keep_quad
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -228,6 +230,7 @@ impl Pending {
                 || compute
                 || wanted
                 || hot
+                || keep_quad
                 || {
                     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -458,7 +461,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_for(p, frame);
         } else {
             let past_grace = !in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace());
-            match budgeted_wait(p.lasting(), p.base.is_some(), past_grace, pipeline_wait_budget()) {
+            match budgeted_wait(p.lasting(), p.base.is_some(), past_grace, pipeline_wait_budget(), quad_variant_waits()) {
                 BudgetedWait::SkipQuadVariant => {
                     // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                     // back to the already-compiled `base` pipeline while workers compile
@@ -551,12 +554,32 @@ fn budgeted_wait(
     is_quad_variant: bool,
     dropped_once: bool,
     budget: Option<Duration>,
+    quad_variant_waits: bool,
 ) -> BudgetedWait {
+    if lasting {
+        return BudgetedWait::DefaultPath;
+    }
+    if is_quad_variant && !quad_variant_waits {
+        return BudgetedWait::SkipQuadVariant;
+    }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) if !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
+/// being made, `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour).
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -2407,25 +2430,38 @@ mod tests {
     #[test]
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
-        // Unset budget always keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None), BudgetedWait::DefaultPath);
+                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
                 }
             }
         }
-        // Lasting pipelines always keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
         assert_eq!(
-            budgeted_wait(false, false, false, b),
+            budgeted_wait(false, false, false, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn quad_mask_variants_are_not_waited_for_by_default() {
+        let b = Some(Duration::from_millis(8));
+        for budget in [None, b] {
+            for dropped_once in [false, true] {
+                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+            }
+        }
+        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, false, b, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
     }
 }
