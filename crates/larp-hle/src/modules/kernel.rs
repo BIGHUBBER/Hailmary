@@ -241,6 +241,9 @@ pub extern "C" fn exit(code: i32) -> ! {
     // upstream also stops PadHaptics, triggers and XInput rumble.
     super::gameinput::stop_rumble_before_exit();
     super::gameinput::shutdown();
+    // Compiled host pipelines kept for the next run, as at the window's
+    // close (`lifecycle::end`).
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
 }
 
