@@ -1745,29 +1745,57 @@ mod tests {
 
     #[test]
     fn held_vecdeque_preserves_fifo_wait_and_signal_order() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
         let mut held: VecDeque<Held> = VecDeque::new();
+        let mut waits = Vec::new();
+        let mut signals = Vec::new();
         for i in 0..32u64 {
-            held.push_back(Held::Wait(0x1000 + i as usize, i));
-            held.push_back(Held::Signal(0x2000 + i as usize, i + 100));
+            let wf = make_fence(0);
+            let sf = make_fence(0);
+            waits.push(wf);
+            signals.push(sf);
+            held.push_back(Held::Wait(crate::fence::FenceRef::retain(wf), i));
+            held.push_back(Held::Signal(crate::fence::FenceRef::retain(sf), i + 100));
         }
         assert_eq!(held.len(), 64);
         for i in 0..32u64 {
             match held.pop_front() {
                 Some(Held::Wait(f, v)) => {
-                    assert_eq!(f, 0x1000 + i as usize);
+                    assert_eq!(f.addr(), waits[i as usize] as usize);
                     assert_eq!(v, i);
                 }
                 _ => panic!("expected Wait at index {i}"),
             }
             match held.pop_front() {
                 Some(Held::Signal(f, v)) => {
-                    assert_eq!(f, 0x2000 + i as usize);
+                    assert_eq!(f.addr(), signals[i as usize] as usize);
                     assert_eq!(v, i + 100);
                 }
                 _ => panic!("expected Signal at index {i}"),
             }
         }
         assert!(held.is_empty());
+        for f in waits.into_iter().chain(signals) {
+            // SAFETY: fences created above with refcount 1 remaining.
+            unsafe {
+                let vtbl = *(f as *const *const *const std::ffi::c_void);
+                let release: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                release(f);
+            }
+        }
     }
 
     #[test]
@@ -1894,16 +1922,15 @@ mod tests {
         let queues_src = vec![0x1000usize, 0x2000, 0x3000];
         let t_vec = Instant::now();
         let mut sink = 0u64;
-        let mut v: Vec<Held> = Vec::with_capacity(items);
+        let mut v: Vec<(usize, u64)> = Vec::with_capacity(items);
         for _ in 0..passes {
             let snap = queues_src.clone();
             for i in 0..items {
-                v.push(Held::Signal(i, i as u64));
+                v.push((i, i as u64));
             }
             for _ in 0..items {
-                if let Held::Signal(_, val) = v.remove(0) {
-                    sink = sink.wrapping_add(val);
-                }
+                let (_, val) = v.remove(0);
+                sink = sink.wrapping_add(val);
             }
             std::hint::black_box(&snap);
         }
@@ -1911,17 +1938,15 @@ mod tests {
 
         let t_deq = Instant::now();
         let mut snap = Vec::new();
-        let mut dq: VecDeque<Held> = VecDeque::with_capacity(items);
+        let mut dq: VecDeque<(usize, u64)> = VecDeque::with_capacity(items);
         for _ in 0..passes {
             snap.clear();
             snap.extend_from_slice(&queues_src);
             for i in 0..items {
-                dq.push_back(Held::Signal(i, i as u64));
+                dq.push_back((i, i as u64));
             }
-            while let Some(item) = dq.pop_front() {
-                if let Held::Signal(_, val) = item {
-                    sink = sink.wrapping_add(val);
-                }
+            while let Some((_, val)) = dq.pop_front() {
+                sink = sink.wrapping_add(val);
             }
             std::hint::black_box(&snap);
         }
@@ -2420,7 +2445,8 @@ mod tests {
         crate::fence::set(gate, 1);
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(false, |_, _| {});
+            let mut queues = Vec::new();
+            drain_held_with(false, &mut queues, |_, _| {});
         }
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");

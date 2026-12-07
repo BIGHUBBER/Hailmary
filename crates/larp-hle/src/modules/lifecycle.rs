@@ -18,6 +18,8 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+#[cfg(test)]
+use windows_sys::w;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR};
 
@@ -1224,7 +1226,12 @@ mod erase_tests {
                 window_proc as *const () as isize,
                 "the layer's CreateWindowExW hooked the window"
             );
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            let title = TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(hwnd as usize))
+                .copied()
+                .unwrap_or(0);
             assert_eq!(
                 title as usize, default_proc as *const () as usize,
                 "the title's own procedure is kept for forwarding"
@@ -1235,7 +1242,7 @@ mod erase_tests {
             let old = SelectObject(dc, bitmap);
 
             assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
-            let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+            let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
             assert_ne!(
                 wm::CallWindowProcW(title, hwnd, wm::WM_ERASEBKGND, dc as usize, 0),
                 0
