@@ -73,6 +73,10 @@ pub mod passrec;
 mod copystat;
 /// Where the process's processor time goes, by function and thread (`LARP_CPU_SAMPLE`).
 mod cpusample;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
