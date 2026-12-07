@@ -37,7 +37,7 @@
 //! with the title's callers of the event that made the range final.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The classes of final ranges.
@@ -86,7 +86,23 @@ static SPAN: [[AtomicUsize; 2]; 2] = [
     [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
     [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
 ];
-static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Seqlock per class guarding publication of widened [`SPAN`] bounds (#1025).
+static SPAN_SEQ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn widen_span(class: Class, start: usize, end: usize) {
+    let idx = class as usize;
+    let s = &SPAN[idx];
+    if start >= s[0].load(Relaxed) && end <= s[1].load(Relaxed) {
+        return;
+    }
+    let seq = SPAN_SEQ[idx].load(Relaxed);
+    SPAN_SEQ[idx].store(seq.wrapping_add(1), Release);
+    std::sync::atomic::fence(Release);
+    s[0].fetch_min(start, Relaxed);
+    s[1].fetch_max(end, Relaxed);
+    SPAN_SEQ[idx].store(seq.wrapping_add(2), Release);
+}
 
 fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
     FINALS.read().unwrap_or_else(|e| e.into_inner())
@@ -98,8 +114,23 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
 
 #[inline]
 fn touches_class(class: Class, from: usize, to: usize) -> bool {
-    let s = &SPAN[class as usize];
-    from < to && from < s[1].load(Relaxed) && to > s[0].load(Relaxed)
+    if from >= to {
+        return false;
+    }
+    let idx = class as usize;
+    let seq1 = SPAN_SEQ[idx].load(Acquire);
+    if seq1 & 1 != 0 {
+        return true;
+    }
+    let s = &SPAN[idx];
+    let lo = s[0].load(Relaxed);
+    let hi = s[1].load(Relaxed);
+    std::sync::atomic::fence(Acquire);
+    let seq2 = SPAN_SEQ[idx].load(Relaxed);
+    if seq1 != seq2 {
+        return true;
+    }
+    from < hi && to > lo
 }
 
 /// Whether `[from, to)` may share a byte with a final range. No lock.
@@ -287,6 +318,7 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
     #[cfg(feature = "diagnostics")]
     let chain = if check::on(class) { crate::writers::title_chain() } else { Default::default() };
     let mut map = finals_mut();
+    widen_span(class, start, end);
     end_in(&mut map, start, end, Ended::Replaced);
     #[cfg(feature = "diagnostics")]
     counts::made(class, end - start);
@@ -308,9 +340,6 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
             check: Default::default(),
         }),
     );
-    let span = &SPAN[class as usize];
-    span[0].fetch_min(start, Relaxed);
-    span[1].fetch_max(end, Relaxed);
     generation
 }
 
