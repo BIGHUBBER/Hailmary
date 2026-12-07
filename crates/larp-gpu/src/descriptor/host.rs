@@ -1676,7 +1676,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten().or(stand_in)
+        kept.flatten()
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the

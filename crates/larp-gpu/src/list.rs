@@ -1707,7 +1707,7 @@ pub(crate) fn copy_into_block(
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::wait(list, crate::barriers::Wait::TextureCopyBefore);
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
@@ -1727,7 +1727,7 @@ pub(crate) fn copy_into_block(
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::wait(list, crate::barriers::Wait::TextureCopyAfter);
     }
     list.keep(buffer);
     true
