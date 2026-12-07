@@ -199,9 +199,14 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     hdr_with(picture, crate::hdr::hdr_active())
 }
 
-fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
+/// The transfer function and `minMaxLuminance` of the picture. For HDR10
+/// (PQ) the runtime turns a pixel into luminance as `linear * 10000 / max`
+/// (`PQCorrectedHdrToLuminance`), so `max` is the display's own peak, from
+/// `display` (`crate::hdr::display_info`: min, max, max full-frame nits);
+/// the whole PQ range only when the display says nothing.
+fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool, display: Option<[f32; 3]>) -> (u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
-        (TRANSFER_PQ, [0.0, 10000.0])
+        (TRANSFER_PQ, display.map_or([0.0, 10000.0], |[min, max, _]| [min, max]))
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         (TRANSFER_SCRGB, [0.0, 80.0])
     } else {
@@ -409,7 +414,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
+        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -445,9 +450,12 @@ mod tests {
         assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
         assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
 
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (TRANSFER_SCRGB, [0.0, 80.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
+        let display = Some([0.05, 800.0, 400.0]);
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true, None), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, None), (TRANSFER_PQ, [0.0, 10000.0]));
+        // HDR10: the display's own min and peak, as AMD's PQ-to-luminance expects.
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, display), (TRANSFER_PQ, [0.05, 800.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false, display), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true, display), (TRANSFER_SRGB, [0.0, 0.0]));
     }
 }

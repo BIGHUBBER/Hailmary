@@ -1569,8 +1569,14 @@ fn forget_inputs() {
     *held(&COPIES) = None;
 }
 
-fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+/// Presents our picture in the swap chain's current buffer; `interpolated`:
+/// it is a generated one (Anti-Lag 2 is told which, just before).
+fn present_swap_chain(swap_chain: &IDXGISwapChain3, interpolated: bool) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    #[cfg(windows)]
+    crate::antilag::frame_type(interpolated);
+    #[cfg(not(windows))]
+    let _ = interpolated;
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
     PRESENTED.fetch_add(1, Relaxed);
@@ -1598,7 +1604,7 @@ fn switch<'a>(
             if kept {
                 let _chain = held(&PRESENT_CHAIN);
                 if let Some(sc) = p.prepare_show(host, Shown::Kept) {
-                    present_swap_chain(&sc);
+                    present_swap_chain(&sc, false);
                 }
             }
             p.wait();
@@ -1677,6 +1683,10 @@ pub(crate) fn present(
     if each == 0 {
         return false;
     }
+    // The title's frame is submitted; what follows presents it and the
+    // frames generated from it (the SDK's `MarkEndOfFrameRendering`).
+    #[cfg(windows)]
+    crate::antilag::end_of_frame();
     let generator = target.0;
     let catch_up_kept = {
         let Some(p) = presenting.as_mut() else { return false };
@@ -1693,7 +1703,7 @@ pub(crate) fn present(
         let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, Shown::Kept));
         drop(p_lock);
         if let Some(sc) = sc {
-            present_swap_chain(&sc);
+            present_swap_chain(&sc, false);
         }
         drop(_chain);
         presenting = held(&PRESENTING);
@@ -2075,7 +2085,7 @@ pub(crate) fn present(
         let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, Shown::Kept));
         drop(p_lock);
         if let Some(sc) = sc {
-            present_swap_chain(&sc);
+            present_swap_chain(&sc, false);
         }
         return true;
     }
@@ -2100,7 +2110,7 @@ pub(crate) fn present(
     });
     drop(p_lock);
     if let Some(sc) = sc {
-        present_swap_chain(&sc);
+        present_swap_chain(&sc, true);
     }
     drop(_chain);
     WAITING.notify_one();
@@ -2181,13 +2191,14 @@ fn pacer() {
                             DROPPED.fetch_add(skipped, Relaxed);
                         }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.prepare_show(host, shown)
+                        let interpolated = matches!(shown, Shown::Generated(_));
+                        p.prepare_show(host, shown).map(|sc| (sc, interpolated))
                     } else {
                         None
                     };
                     drop(p_lock);
-                    if let Some(sc) = sc {
-                        present_swap_chain(&sc);
+                    if let Some((sc, interpolated)) = sc {
+                        present_swap_chain(&sc, interpolated);
                     }
                     drop(_chain);
                     held(&PRESENTING)
