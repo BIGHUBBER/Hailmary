@@ -1045,7 +1045,44 @@ fn set_bits(taken: &mut [u64], first: usize, n: usize) {
     }
 }
 
+/// Clears bits in `[first, end)`, calling `on_set(bit)` for each set bit before
+/// clearing it, and returns how many bits were set.
+fn clear_bits_and_drain(taken: &mut [u64], first: usize, end: usize, mut on_set: impl FnMut(usize)) -> u32 {
+    if first >= end {
+        return 0;
+    }
+    let w0 = first >> 6;
+    let w1 = (end - 1) >> 6;
+    let first_mask = !0u64 << (first & 63);
+    let end_mask = !0u64 >> ((64 - (end & 63)) & 63);
+    let mut given = 0u32;
+    let mut drain_word = |wi: usize, mask: u64| {
+        let mut bits = taken[wi] & mask;
+        if bits == 0 {
+            return;
+        }
+        given += bits.count_ones();
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            on_set((wi << 6) + tz);
+            bits &= bits - 1;
+        }
+        taken[wi] &= !mask;
+    };
+    if w0 == w1 {
+        drain_word(w0, first_mask & end_mask);
+        return given;
+    }
+    drain_word(w0, first_mask);
+    for wi in (w0 + 1)..w1 {
+        drain_word(wi, !0u64);
+    }
+    drain_word(w1, end_mask);
+    given
+}
+
 /// Clears bits in `[first, end)` and returns how many of them were set.
+#[allow(dead_code)]
 fn clear_and_count_bits(taken: &mut [u64], first: usize, end: usize) -> u32 {
     if first >= end {
         return 0;
@@ -1543,24 +1580,23 @@ impl HostHeap {
             return;
         };
         let end = at.saturating_add(n).min(self.dynamic) as usize;
+        let mut retired = Vec::new();
         if (at as usize) < end {
+            // Take kept resources under `next` while the slots still read taken
+            // (#1735): once cleared, another recorder could reuse a slot and
+            // store its resource there before we drained `kept`.
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            let given = clear_and_count_bits(&mut guard.1, at as usize, end);
+            let given = clear_bits_and_drain(&mut guard.1, at as usize, end, |bit| {
+                let index = (self.dynamic_base as usize).saturating_add(bit);
+                if let Some(slot) = self.kept.get(index)
+                    && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    retired.push(old);
+                }
+            });
             if given > 0 {
                 self.free.fetch_add(given, std::sync::atomic::Ordering::Release);
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Release);
-            }
-        }
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = self.dynamic_base as usize + at as usize;
-        let to = from + end.saturating_sub(at as usize);
-        let mut retired = Vec::new();
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                retired.push(old);
             }
         }
         if !retired.is_empty() {
