@@ -5762,7 +5762,6 @@ mod tests {
             }
         }
     }
-    }
 
     #[test]
     fn neutral_for_binds_plain_2d_and_falls_back_to_null_for_2d_array() {

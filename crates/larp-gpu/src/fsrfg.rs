@@ -56,7 +56,82 @@ const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION: u32 = make_version(4, 0, 2);
+
+/// `FFX_FRAMEGENERATION_MAKE_VERSION`.
+const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 22) | (minor << 12) | patch
+}
+
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion`
+/// ([`negotiate`] of the versions the runtime offers), or why there is none.
+fn header_version(library: ffx::Library) -> Result<u32, String> {
+    if library != ffx::Library::Amd {
+        return Ok(HEADERS_VERSION);
+    }
+    let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+    negotiate(offered.iter().map(|(_, name)| name.as_str()))
+}
+
+/// Of the runtime's offered versions (named like `4.0.1 *`; in any order),
+/// the newest not newer than our headers: never a version it does not offer.
+fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> Result<u32, String> {
+    let parsed: Vec<u32> = offered.into_iter().filter_map(parse_version).collect();
+    if parsed.is_empty() {
+        return Ok(HEADERS_VERSION);
+    }
+    parsed.iter().copied().filter(|&v| v <= HEADERS_VERSION).max().ok_or_else(|| {
+        let list: Vec<String> = parsed.iter().map(|&v| version_name(v)).collect();
+        format!(
+            "the runtime offers frame generation {} only, all newer than our headers' {}; no version it supports can be named",
+            list.join(", "),
+            version_name(HEADERS_VERSION)
+        )
+    })
+}
+
+/// `major.minor.patch` of a [`make_version`] value.
+fn version_name(v: u32) -> String {
+    format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3ff, v & 0xfff)
+}
+
+/// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it: exactly three
+/// numbers.
+fn parse_version(name: &str) -> Option<u32> {
+    let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
+    (major < 1024 && minor < 1024 && patch < 4096).then(|| make_version(major, minor, patch))
+}
+
+#[test]
+fn versions_are_named_as_the_runtime_names_them() {
+    assert_eq!(HEADERS_VERSION, (4 << 22) | 2);
+    assert_eq!(parse_version("4.0.1 *"), Some(make_version(4, 0, 1)));
+    assert_eq!(parse_version("3.1.6"), Some(make_version(3, 1, 6)));
+    assert_eq!(parse_version("?"), None);
+    for odd in ["4.0", "4", "4.0.2-rc", "4.0.1-beta *", "4.0.1*", "4.0.x", "4.0.1.7", ""] {
+        assert_eq!(parse_version(odd), None, "{odd:?}");
+    }
+    assert!(parse_version("4.0.1 *").unwrap() < HEADERS_VERSION);
+}
+
+#[test]
+fn the_newest_offered_version_not_newer_than_our_headers_is_named() {
+    let v = make_version;
+    assert_eq!(negotiate(["4.0.1 *"]), Ok(v(4, 0, 1)));
+    assert_eq!(negotiate(["4.0.2 *", "4.0.1"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["5.0.0 *", "4.0.2", "4.0.1"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["4.0.1", "4.0.2"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["4.0.1", "5.0.0", "4.0.0"]), Ok(v(4, 0, 1)));
+    assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), Ok(v(4, 0, 1)));
+    assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), Ok(v(3, 1, 6)));
+    assert_eq!(negotiate([] as [&str; 0]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["?", ""]), Ok(HEADERS_VERSION));
+    assert!(negotiate(["5.0.0 *"]).is_err());
+}
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -334,13 +409,21 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        let named = header_version(library)?;
+        if named != HEADERS_VERSION {
+            tracing::info!(
+                named = version_name(named),
+                headers = version_name(HEADERS_VERSION),
+                "FSR frame generation: the runtime's version is older than our headers; the context names the runtime's"
+            );
+        }
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
-            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: named };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
                 flags,
