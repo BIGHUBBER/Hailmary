@@ -8,7 +8,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 | Command | Description |
 |---|---|
-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
+| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget auto\|title\|<MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget`: `auto` (default: a third of a card under 10 GiB, floored at up to 1536 MB capped at half the live budget), `title` (keep the title's own budget), or `<MB>` (CLI and `settings.ini` `stream_budget`). `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. |
 | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
