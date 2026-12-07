@@ -2861,12 +2861,9 @@ mod loaded_detile_tests {
             key: crate::resource::placed_desc_key(&desc),
             shown: None,
             shown_name: None,
-            shown_whole: false,
             shown_hashes: None,
-            target: 0,
             changes: std::collections::VecDeque::new(),
             next_change: 0,
-            cpu_slices: std::collections::BTreeMap::new(),
             cpu_image: None,
             loaded: Some(Box::new(super::Loading {
                 field: false,

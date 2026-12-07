@@ -1742,18 +1742,6 @@ struct Picked {
     entry: Option<u32>,
 }
 
-impl Picked {
-    fn same(&self, other: &Self) -> bool {
-        self.watch == other.watch
-            && self.entry == other.entry
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
-                _ => false,
-            }
-    }
-}
-
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
