@@ -88,6 +88,78 @@ fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications) 
 }
 
 #[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
+
+    /// A console-style procedure: answers WM_PAINT without painting.
+    extern "system" fn ignores_paint(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if message == wm::WM_PAINT {
+            return 0;
+        }
+        // SAFETY: the system's default for everything else.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// A window of class `ignores_paint` behind our procedure, as `hook`
+    /// puts it (without the theme and IME parts, which need no test here).
+    fn window() -> HWND {
+        // SAFETY: a window of this test's thread, destroyed by the caller.
+        unsafe {
+            let class = w!("larp-paint-test");
+            let wc = wm::WNDCLASSW {
+                lpfnWndProc: Some(ignores_paint),
+                lpszClassName: class,
+                ..std::mem::zeroed()
+            };
+            wm::RegisterClassW(&wc);
+            let hwnd = wm::CreateWindowExW(
+                // Shown (a hidden window has no update region) but off every
+                // monitor, never activated and kept off the taskbar.
+                wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, class, w!(""),
+                wm::WS_POPUP | wm::WS_VISIBLE, -32000, -32000, 64, 64,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+            wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+            wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+            hwnd
+        }
+    }
+
+    #[test]
+    fn a_paint_the_title_leaves_pending_is_validated() {
+        let hwnd = window();
+        // SAFETY: our window, on this thread.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert_ne!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            assert_eq!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 0);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn nothing_pending_is_left_alone() {
+        let hwnd = window();
+        // SAFETY: our window, on this thread.
+        unsafe {
+            // Validated already: the extra WM_PAINT finds nothing to do.
+            ValidateRect(hwnd, std::ptr::null());
+            finish_paint(hwnd);
+            assert_eq!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 0);
+            // Other messages never validate a pending region.
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            wm::SendMessageW(hwnd, wm::WM_NULL, 0, 0);
+            assert_ne!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 0);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
 mod suspend_tests {
     use super::*;
 
@@ -355,7 +427,7 @@ extern "system" fn window_proc(
     // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
     // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
     // calling `CallWindowProcW(NULL, ...)`.
-    unsafe {
+    let result = unsafe {
         match title.filter(|&p| p != 0) {
             Some(proc) => {
                 let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
@@ -363,7 +435,11 @@ extern "system" fn window_proc(
             }
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    };
+    if message == wm::WM_PAINT {
+        finish_paint(hwnd);
     }
+    result
 }
 
 /// Whether `message` is a direct close or a masked system close command.
@@ -381,6 +457,32 @@ fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'s
         wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
         wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
         _ => None,
+    }
+}
+
+/// After the title's procedure answered a `WM_PAINT`: if it left the
+/// update region pending (a console window procedure never paints, nor
+/// passes the message on), validates it the way `DefWindowProc` would
+/// have, with `BeginPaint`/`EndPaint`. Otherwise the system posts the
+/// same `WM_PAINT` again every time the queue is empty, and a title
+/// thread that drains its messages until none are left never stops
+/// (#2155). A procedure that painted, or passed the message on, left
+/// nothing pending, and this does nothing.
+fn finish_paint(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetUpdateRect, PAINTSTRUCT};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a window of this thread, inside its own WM_PAINT.
+    unsafe {
+        if GetUpdateRect(hwnd, std::ptr::null_mut(), 0) == 0 {
+            return;
+        }
+        let mut paint: PAINTSTRUCT = std::mem::zeroed();
+        if !BeginPaint(hwnd, &mut paint).is_null() {
+            EndPaint(hwnd, &paint);
+        }
+    }
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("window: the title left a paint pending; validated it as the system's default procedure would");
     }
 }
 
