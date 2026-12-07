@@ -402,6 +402,8 @@ pub(crate) struct State {
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
+    /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
+    hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -466,7 +468,10 @@ pub(crate) struct State {
     /// its array (`crate::tablefill`): a persistent table is bound again
     /// at whatever slot with no fill, and its list stands while nothing
     /// wrote into it.
-    persistent: Vec<Box<Built>>,
+    persistent: crate::host::FastMap<u32, Box<Built>>,
+    /// Recycled [`Built`] allocations for [`State::persistent`], capped so
+    /// idle lists do not retain per-table scratch buffers indefinitely.
+    built_pool: Vec<Box<Built>>,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -850,13 +855,24 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
-        self.persistent.iter_mut().for_each(|b| b.made = false);
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        for (_, mut b) in self.persistent.drain() {
+            b.reuse();
+            if self.built_pool.len() < BUILT_POOL_MOST {
+                self.built_pool.push(b);
+            }
+        }
+        crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
     }
 }
+
+/// A table slot index. `tablefill::INDEX` is the complete index field in
+/// an entry, so the byte-slot lists need no wider integer.
+type TableSlot = u16;
+const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
@@ -918,18 +934,10 @@ impl State {
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
-/// A persistent table's copy in a list that goes this many list resets
-/// unused is given back (from Gimzzy larp 2.0.0).
-const IDLE_RESETS: u8 = 16;
-
 #[derive(Default)]
 struct Built {
     /// It holds a list.
     made: bool,
-    /// List resets since this copy was last built (a persistent table's copy
-    /// not used for [`IDLE_RESETS`] resets is freed: each list kept every
-    /// copy it ever made).
-    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -962,7 +970,7 @@ struct Built {
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
-    bytes: Vec<u32>,
+    bytes: Vec<TableSlot>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -978,7 +986,7 @@ struct Built {
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
-    before_bytes: Vec<u32>,
+    before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
@@ -1026,11 +1034,43 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// Max capacity kept per vector inside a [`Built`] across list resets.
+const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max recycled [`Built`] boxes kept per idle [`State`].
+const BUILT_POOL_MOST: usize = 8;
+
+fn reuse_built_vec<T>(v: &mut Vec<T>) {
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+impl Built {
+    /// Empties the built list and drops oversized per-vector capacities so
+    /// idle command lists do not retain megabytes of descriptor-table scratch.
+    fn reuse(&mut self) {
+        self.made = false;
+        self.prior = false;
+        self.owed = 0;
+        reuse_built_vec(&mut self.entries);
+        reuse_built_vec(&mut self.owing);
+        reuse_built_vec(&mut self.at);
+        reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.bytes);
+        reuse_built_vec(&mut self.records);
+        reuse_built_vec(&mut self.before);
+        reuse_built_vec(&mut self.before_bytes);
+        reuse_built_vec(&mut self.found);
+    }
+}
+
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.made = false;
+        self.built.reuse();
     }
 }
 
@@ -1891,14 +1931,49 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_in_place_tests {
+    use super::joined;
+
+    #[test]
+    fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([
+            (20, 30),
+            (10, 20),
+            (12, 15),
+            (35, 40),
+            (35, 38),
+            (50, 60),
+        ]);
+        let capacity = ranges.capacity();
+
+        let joined = joined(ranges);
+
+        assert_eq!(joined, [(10, 30), (35, 40), (50, 60)]);
+        assert_eq!(joined.capacity(), capacity);
+    }
+
+    #[test]
+    fn joins_empty_ranges_without_allocating() {
+        let ranges = Vec::new();
+        let joined = joined(ranges);
+        assert!(joined.is_empty());
+    }
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -2319,6 +2394,7 @@ impl State {
             depth_view,
             viewports,
             scissors,
+            hud_scissors,
             blend,
             stencil,
             depth_bounds,
@@ -2341,7 +2417,8 @@ impl State {
             root_uav_slots,
             table_slots,
             persistent,
-            lent: _,
+            built_pool,
+            lent,
             singles,
             list_views,
             tables_gone,
@@ -2377,6 +2454,7 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
+        hud_scissors.reuse();
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -2398,15 +2476,20 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with their vectors' room: a list reset forgets them.)
+        // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for b in persistent.iter_mut() {
-            b.made = false;
-            if b.idle < IDLE_RESETS {
-                b.idle += 1;
-            } else if b.words.capacity() != 0 {
-                **b = Built::default();
+        // merge: upstream's leak fix (a3e55315) gives every persistent copy
+        // back at each reset, which supersedes the fork's IDLE_RESETS aging
+        // (952e7934); the `idle` field went with it.
+        for (_, mut b) in persistent.drain() {
+            b.reuse();
+            if built_pool.len() < BUILT_POOL_MOST {
+                built_pool.push(b);
             }
+        }
+        persistent.reuse();
+        if let Some(b) = lent.as_mut() {
+            b.reuse();
         }
         singles.0 = 0;
         singles.1.reuse();
@@ -2418,7 +2501,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
-        input_copies.clear();
+        input_copies.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2951,7 +3034,9 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
+                crate::descriptor::host::find_in_list(a, 1)
+            });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -3220,6 +3305,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
+        // to this list while binding this draw/dispatch (zero TLS traffic when off).
+        let _memo = crate::descriptor::host::copy_memo()
+            .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3543,7 +3632,7 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
@@ -5372,9 +5461,11 @@ impl State {
                     .iter()
                     .filter(|&&k| {
                         let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                        (table_plan.every_slot || slot) && reads.has(k)
+                        (table_plan.every_slot || slot) && reads.has(u32::from(k))
                     })
-                    .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
+                    .filter_map(|&k| {
+                        Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                    }),
             );
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -5617,13 +5708,14 @@ impl State {
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
+                let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
                 let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
                 let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
-                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
+                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
@@ -5642,7 +5734,7 @@ impl State {
                             _ => old,
                         };
                         if was_bytes {
-                            built.bytes.push(k);
+                            built.bytes.push(slot);
                         }
                         carried += 1;
                         continue;
@@ -5658,7 +5750,7 @@ impl State {
                 }
                 let (entry, bytes_bit) = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
-                        built.bytes.push(k);
+                        built.bytes.push(slot);
                         (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, BYTES)
                     }
                     None => (
@@ -5679,7 +5771,6 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-            built.idle = 0;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -5912,11 +6003,8 @@ impl State {
         match at {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
-                let i = i as usize;
-                if self.persistent.len() <= i {
-                    self.persistent.resize_with(i + 1, Box::default);
-                }
-                &mut self.persistent[i]
+                let pool = &mut self.built_pool;
+                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
         }
     }
@@ -5925,7 +6013,7 @@ impl State {
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
-            At::Persistent(i) => &self.persistent[i as usize],
+            At::Persistent(i) => &self.persistent[&i],
         }
     }
 
@@ -6533,14 +6621,9 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
-    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
-        let rects: Vec<RECT> = self.scissors.iter().map(|r| RECT {
-            left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
-            right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
-            top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
-            bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
-        }).collect();
-        scissors(list, &rects);
+    fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
+        scissors(list, &self.hud_scissors);
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -7710,5 +7793,53 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+}
+
+fn map_hud_scissors_into(
+    output: &mut Vec<RECT>,
+    source: &[RECT],
+    viewport: D3D12_VIEWPORT,
+) {
+    output.clear();
+    output.extend(source.iter().map(|r| RECT {
+        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+    }));
+}
+
+#[cfg(test)]
+mod hud_scissors_reuse_tests {
+    use super::{map_hud_scissors_into, RECT};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    #[test]
+    fn reuses_capacity_and_clears_previous_scissors() {
+        let source = [RECT { left: 10, top: 20, right: 30, bottom: 40 }];
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut output = Vec::new();
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        let capacity = output.capacity();
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            (output[0].left, output[0].top, output[0].right, output[0].bottom),
+            (5, 10, 15, 20)
+        );
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        assert_eq!(output.capacity(), capacity);
+        map_hud_scissors_into(&mut output, &[], viewport);
+        assert!(output.is_empty());
+        assert_eq!(output.capacity(), capacity);
     }
 }

@@ -153,6 +153,7 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     // Keep system-memory upload/staging heaps at WDDM default NORMAL instead of
     // demoting them to LOW (per AMD review).
+    // merge: fork-only guard kept on top of upstream's final #1450 (otherwise identical).
     if matches!(priority, Priority::Low) {
         return;
     }

@@ -17,6 +17,8 @@
 //! straight into the caller's destination while the 256-entry history is
 //! kept across strips, and each block is rebuilt with SWAR helpers.
 
+// merge: upstream's thread-local `RECORDS` scratch (#1585) is not kept: the
+// fork's strip decoder (31446ea9) builds no records vector to reuse.
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

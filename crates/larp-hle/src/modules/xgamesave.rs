@@ -387,6 +387,8 @@ fn container_versions(root: &Path) -> Vec<Version> {
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    // merge: upstream 71b50182 dedups containers after migration crash recovery.
+    out.dedup_by(|a, b| a.name == b.name);
     out
 }
 
@@ -446,6 +448,10 @@ fn used_bytes_except(
     prune: bool,
 ) -> u64 {
     let mut total = 0u64;
+    // merge: (upstream 71b50182) a crash after `migrate` committed the new
+    // folder but before it removed the old one leaves both; each container
+    // is counted once.
+    let mut counted = std::collections::HashSet::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -461,12 +467,17 @@ fn used_bytes_except(
                 let _ = std::fs::remove_dir_all(&path);
             }
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current_in(&path, prune) {
+            if counted.insert(name.clone())
+                && let Ok(Some(v)) = current_in(&path, prune)
+            {
                 total += v.total_size();
             }
         } else if prune
             && let Some(decoded) = decode(&file)
             && let Some(dir) = migrate(root, &decoded, &path)
+            && let Some(new_name) = dir.file_name()
+            && skip_dir_name.is_none_or(|s| s != new_name)
+            && counted.insert(new_name.to_os_string())
             && let Ok(Some(v)) = current_named_in(&dir, &decoded, true)
         {
             total += v.total_size();
@@ -710,6 +721,38 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     assert_eq!(found.len(), 1);
 }
 
+/// If a crash happens after `migrate` commits `v1` to the new folder and before
+/// it removes the old one, the next scan sees both folders and must still
+/// report the container once (not double-count it in the used bytes or emit
+/// duplicate entries during enumeration).
+// merge: upstream 71b50182's test, adapted to the fork's `migrate_root` /
+// `container_versions` / `used_bytes_except` helpers.
+#[cfg(test)]
+#[test]
+fn crash_after_migration_commit_does_not_duplicate_container() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-mig-dedup-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+
+    migrate_root(&root);
+    let found = container_versions(&root);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "slot");
+    assert!(!old.exists(), "old folder should be removed during recovery");
+
+    // Re-create the crash-after-commit state to verify the used bytes are not double-counted.
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let used = used_bytes_except(&root, None, false);
+    let used_pruned = used_bytes_except(&root, None, true);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(used, 4);
+    assert_eq!(used_pruned, 4);
+}
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_write();

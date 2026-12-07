@@ -237,13 +237,17 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // merge: fork waits briefly for PlayStation readers to flush the stop;
+    // upstream also stops PadHaptics, triggers and XInput rumble.
     super::gameinput::stop_rumble_before_exit();
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -251,6 +255,7 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -321,6 +326,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::stop_rumble_before_exit();
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }

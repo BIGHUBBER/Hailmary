@@ -19,16 +19,16 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
-/// Returns `SizeOfImage` from the PE optional header at `base` (0 if unreadable).
+/// The `SizeOfImage` of the image mapped at `base` (0 if `base` is 0).
 pub fn image_size(base: usize) -> usize {
     if base == 0 {
         return 0;
     }
-    // SAFETY: `base` is a mapped PE32+ image from `set_main_image`.
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
     unsafe {
-        let e_lfanew = std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
-        // Optional header starts at e_lfanew + 24; SizeOfImage is at +56 (0x38).
-        std::ptr::read_unaligned((base + e_lfanew + 24 + 56) as *const u32) as usize
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
     }
 }
 
