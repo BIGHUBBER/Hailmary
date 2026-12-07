@@ -2491,11 +2491,14 @@ mod tests {
 
     #[test]
     fn outside_cuts_out_the_cards_own_ranges() {
-        assert_eq!(outside(0, 100, &[]), [(0, 100)]);
-        assert_eq!(outside(0, 100, &[(20, 30), (50, 60)]), [(0, 20), (30, 50), (60, 100)]);
-        assert_eq!(outside(25, 55, &[(20, 30), (50, 60)]), [(30, 50)]);
-        assert!(outside(20, 30, &[(10, 40)]).is_empty());
-        assert_eq!(outside(0, 10, &[(10, 20)]), [(0, 10)]);
+        let collect = |from, to, skip: &[(usize, usize)]| -> Vec<(usize, usize)> {
+            outside(from, to, skip).iter().copied().collect()
+        };
+        assert_eq!(collect(0, 100, &[]), [(0, 100)]);
+        assert_eq!(collect(0, 100, &[(20, 30), (50, 60)]), [(0, 20), (30, 50), (60, 100)]);
+        assert_eq!(collect(25, 55, &[(20, 30), (50, 60)]), [(30, 50)]);
+        assert!(collect(20, 30, &[(10, 40)]).is_empty());
+        assert_eq!(collect(0, 10, &[(10, 20)]), [(0, 10)]);
     }
 
     /// Writers over overlapping ranges that cross stripes: each range ends

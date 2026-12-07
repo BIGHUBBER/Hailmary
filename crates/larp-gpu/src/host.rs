@@ -6580,6 +6580,27 @@ fn push_declared_range<T>(
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
+fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
+    let mut closed: Vec<Closed> = Vec::new();
+    for &list in runs {
+        for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let range = (*address, *address + *len);
+            match closed
+                .iter_mut()
+                .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
+            {
+                Some((_, ranges, _)) => {
+                    if !ranges.contains(&range) {
+                        ranges.push(range);
+                    }
+                }
+                None => closed.push((copy.clone(), vec![range], from.clone())),
+            }
+        }
+    }
+    closed
+}
+
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
