@@ -1732,15 +1732,47 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
-    /// Cached spans `(shadow, min_from, max_to)` and their summed byte length,
-    /// rebuilt only when [`Span`] membership or bounds change.
-    spans_cache: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
-    spans_bytes: u64,
-    spans_dirty: bool,
     /// Reusable buffer for slot indices collected in a pass.
     scratch_slots: Vec<u32>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// `spans` as the pass hands them on ([`Picks::publish`]), made again
+    /// only when a copy comes or goes or its span changes (`spans_dirty`):
+    /// most passes change none.
+    published: Option<PublishedSpans>,
+    spans_dirty: bool,
+}
+
+/// Per host copy of [`Picks`], the span its picked views cover: those whose
+/// card buffer is the layer's as one batch for the list to hold, the others
+/// to refresh one by one.
+#[derive(Clone)]
+struct PublishedSpans {
+    owned: std::sync::Arc<crate::host::OwnedBatch>,
+    unowned: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+}
+
+impl Picked {
+    /// Whether `other` is what `self` keeps: the same watch, entry, and copy
+    /// over the same range.
+    fn same(&self, other: &Picked) -> bool {
+        self.watch == other.watch
+            && self.entry == other.entry
+            && match (&self.copy, &other.copy) {
+                (None, None) => true,
+                (Some((a, a_from, a_to)), Some((b, b_from, b_to))) => {
+                    std::sync::Arc::ptr_eq(a, b) && (a_from, a_to) == (b_from, b_to)
+                }
+                _ => false,
+            }
+    }
+}
+
+impl Span {
+    /// The span the views cover: lowest beginning, highest end.
+    fn outer(&self) -> Option<(u64, u64)> {
+        Some((*self.from.keys().next()?, *self.to.keys().next_back()?))
+    }
 }
 
 impl Default for Picks {
@@ -1757,11 +1789,10 @@ impl Default for Picks {
             by_entry: Default::default(),
             by_watch: Default::default(),
             spans: Default::default(),
-            spans_cache: Default::default(),
-            spans_bytes: 0,
-            spans_dirty: false,
             scratch_slots: Vec::new(),
             views: 0,
+            published: None,
+            spans_dirty: false,
         }
     }
 }
@@ -1813,6 +1844,7 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
+                let outer = span.outer();
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -1824,21 +1856,8 @@ impl Picks {
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                     self.spans_dirty = true;
-                } else {
-                    if *from == span.min_from
-                        && !span.from.contains_key(from)
-                        && let Some(&min) = span.from.keys().next()
-                    {
-                        span.min_from = min;
-                        self.spans_dirty = true;
-                    }
-                    if *to == span.max_to
-                        && !span.to.contains_key(to)
-                        && let Some(&max) = span.to.keys().next_back()
-                    {
-                        span.max_to = max;
-                        self.spans_dirty = true;
-                    }
+                } else if span.outer() != outer {
+                    self.spans_dirty = true;
                 }
                 self.views -= 1;
             }
@@ -1867,47 +1886,48 @@ impl Picks {
                     to: Default::default(),
                 }
             });
-            if *from < span.min_from {
-                span.min_from = *from;
-                self.spans_dirty = true;
-            }
-            if *to > span.max_to {
-                span.max_to = *to;
-                self.spans_dirty = true;
-            }
+            let outer = span.outer();
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
+            if span.outer() != outer {
+                self.spans_dirty = true;
+            }
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
-    fn spans(&mut self) -> (std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>, u64) {
-        if self.spans_dirty {
-            let fill = |out: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-                        spans: &crate::host::FastMap<usize, Span>| {
-                out.clear();
-                out.reserve(spans.len());
-                let mut sum = 0u64;
-                for span in spans.values() {
-                    sum += span.max_to.saturating_sub(span.min_from);
-                    out.push((span.shadow.clone(), span.min_from, span.max_to));
-                }
-                sum
-            };
-            let bytes = if let Some(out) = std::sync::Arc::get_mut(&mut self.spans_cache) {
-                fill(out, &self.spans)
-            } else {
-                let mut out = Vec::with_capacity(self.spans.len());
-                let sum = fill(&mut out, &self.spans);
-                self.spans_cache = std::sync::Arc::new(out);
-                sum
-            };
-            self.spans_bytes = bytes;
+    /// The slot is `now` (none: no view that reads anything): what is kept
+    /// of it changes only if `now` differs.
+    fn update(&mut self, slot: u32, now: Option<Picked>) {
+        match (self.slots.get(&slot), &now) {
+            (None, None) => return,
+            (Some(was), Some(now)) if was.same(now) => return,
+            _ => {}
+        }
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
+    }
+
+    /// `spans` as the pass hands them on, made again only if they changed.
+    fn publish(&mut self) -> PublishedSpans {
+        if self.spans_dirty || self.published.is_none() {
+            let (owned, unowned): (Vec<_>, Vec<_>) = self
+                .spans
+                .values()
+                .filter_map(|span| {
+                    let (from, to) = span.outer()?;
+                    Some((span.shadow.clone(), from, to))
+                })
+                .partition(|(shadow, _, _)| shadow.only_held());
+            self.published =
+                Some(PublishedSpans { owned: crate::host::OwnedBatch::new(owned), unowned: unowned.into() });
             self.spans_dirty = false;
         }
-        (self.spans_cache.clone(), self.spans_bytes)
+        self.published.clone().expect("published above")
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -4039,21 +4059,12 @@ impl State {
                     }
                 }
             }
-            let same = match (picks.slots.get(&index), now.as_ref()) {
-                (None, None) => true,
-                (Some(b), Some(n)) => b.same(n),
-                _ => false,
-            };
-            if !same {
-                picks.take(index);
-                if let Some(now) = now {
-                    picks.put(index, now);
-                }
-            }
+            picks.update(index, now);
         }
-        // Per host copy, the span its picked views cover ([`Picks`]' own).
+        // Per host copy, the span its picked views cover ([`Picks`]' own),
+        // made again only when it changed.
         let views = picks.views;
-        let (spans, bytes) = picks.spans();
+        let published = picks.publish();
         let looked = slots.len();
         {
             use crate::host::Reuse;
@@ -4061,6 +4072,11 @@ impl State {
             picks.scratch_slots = slots;
         }
         drop(kept);
+        // The copies whose card buffer is the layer's are only held
+        // (`Shadow::owned_use`): as one batch, with the list's lock taken
+        // once.
+        list.hold_owned_batch(&published.owned, Who::HeapViews);
+        let spans = &published.unowned;
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4068,28 +4084,23 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        //
-        // `only_held()` copies (pieces, owned, fed, uploaded) also carry
-        // `NOT_WATCHED`, yet `refresh` only holds them on `list`; they are
-        // never throttled here. Non-owned unwatched copies still refresh at
-        // most once per frame, while secondary lists in the same frame hold
-        // the copy alive and register it for cross-queue ordering.
+        // (The batch's copies are not refreshed: none is asked of `WHOLE`.)
+        // Non-owned unwatched copies still refresh at most once per frame
+        // (unless a subsequent pass asks for a wider range), while secondary
+        // lists in the same frame hold the copy alive for cross-queue ordering.
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, (u64, u64, u64)>>> =
             std::sync::Mutex::new(None);
-        for (shadow, from, to) in &*spans {
-            if !shadow.only_held() && shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame, unless a subsequent pass asks for a wider range.
-                const EVERY: u64 = 1;
-                let skip = {
-                    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-                    let whole = whole.get_or_insert_with(Default::default);
-                    if whole.len() > 8192 {
-                        whole.retain(|_, (f, _, _)| *f >= frame.saturating_sub(1));
-                    }
-                    match whole.get(&key) {
+        if !spans.is_empty() {
+            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+            let whole = whole.get_or_insert_with(Default::default);
+            if whole.len() > 8192 {
+                whole.retain(|_, (f, _, _)| *f >= frame.saturating_sub(1));
+            }
+            for (shadow, from, to) in spans.iter() {
+                if shadow.unwatched() {
+                    let key = shadow.id() as usize;
+                    const EVERY: u64 = 1;
+                    let skip = match whole.get(&key) {
                         Some(&(last_frame, last_from, last_to))
                             if frame < last_frame + EVERY && *from >= last_from && *to <= last_to =>
                         {
@@ -4099,17 +4110,18 @@ impl State {
                             whole.insert(key, (frame, *from, *to));
                             false
                         }
+                    };
+                    if skip {
+                        let _ = list.hold_copy(shadow);
+                        continue;
                     }
-                };
-                if skip {
-                    let _ = list.hold_copy(shadow);
-                    continue;
                 }
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let copies = published.owned.len() + spans.len();
+        HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -4120,8 +4132,8 @@ impl State {
             tracing::debug!(
                 slots = looked,
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies,
+                mb = (published.owned.span_bytes() + spans.iter().map(|s| s.2 - s.1).sum::<u64>()) >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -7793,6 +7805,50 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    fn picked(watch: (u64, u64), entry: Option<u32>) -> Picked {
+        Picked { copy: None, watch, entry }
+    }
+
+    #[test]
+    fn an_unchanged_slot_is_kept_as_it_was() {
+        let mut picks = Picks::default();
+        picks.update(7, Some(picked((0x1000, 0x2000), Some(3))));
+        assert!(picks.by_entry.contains(&(3, 7)));
+        assert!(picks.by_watch[&(0x1000, 0x2000)].contains(&7));
+
+        // The same again: nothing moves.
+        picks.spans_dirty = false;
+        picks.update(7, Some(picked((0x1000, 0x2000), Some(3))));
+        assert_eq!(picks.slots.len(), 1);
+        assert!(!picks.spans_dirty);
+
+        // Another entry and watch: the old ones go.
+        picks.update(7, Some(picked((0x3000, 0x4000), Some(4))));
+        assert!(!picks.by_entry.contains(&(3, 7)) && picks.by_entry.contains(&(4, 7)));
+        assert!(!picks.by_watch.contains_key(&(0x1000, 0x2000)));
+        assert!(picks.by_watch[&(0x3000, 0x4000)].contains(&7));
+
+        // No view any more: the slot goes; a slot never kept stays out.
+        picks.update(7, None);
+        picks.update(8, None);
+        assert!(picks.slots.is_empty() && picks.by_entry.is_empty() && picks.by_watch.is_empty());
+    }
+
+    #[test]
+    fn spans_are_published_again_only_when_they_change() {
+        let mut picks = Picks::default();
+        let first = picks.publish();
+        assert!(first.owned.is_empty() && first.unowned.is_empty());
+        let again = picks.publish();
+        assert!(std::sync::Arc::ptr_eq(&first.owned, &again.owned));
+        assert!(std::sync::Arc::ptr_eq(&first.unowned, &again.unowned));
+
+        picks.spans_dirty = true;
+        let remade = picks.publish();
+        assert!(!std::sync::Arc::ptr_eq(&first.owned, &remade.owned));
+        assert!(!picks.spans_dirty);
     }
 }
 
