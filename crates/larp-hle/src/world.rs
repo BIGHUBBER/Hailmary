@@ -260,7 +260,10 @@ pub unsafe fn install(base: usize, w: &WorldNatives) {
 /// Off, the menu has no World page and nothing of the title is looked up.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_WORLD_MENU"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_WORLD_MENU")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    })
 }
 
 /// Whether this build has the World page's calls.

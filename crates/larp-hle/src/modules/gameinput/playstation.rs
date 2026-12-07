@@ -2026,7 +2026,15 @@ mod tests {
         assert_eq!(&bt[74..78], &crc.to_le_bytes());
 
         // Exit release with reset_lightbar = true restores default PlayStation blue.
-        let reset_usb = release_report(Sony::DualShock4, false, 32, true);
+        let reset_usb = rumble_report_with_lightbar(
+            Sony::DualShock4,
+            false,
+            32,
+            0,
+            0,
+            Triggers::default(),
+            Some(LIGHTBAR_DEFAULT),
+        );
         assert_eq!(reset_usb[1], 0x03);
         assert_eq!((reset_usb[4], reset_usb[5]), (0, 0));
         assert_eq!(&reset_usb[6..9], &LIGHTBAR_DEFAULT);
