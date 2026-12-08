@@ -116,7 +116,12 @@ struct Vtbl {
     update: unsafe extern "system" fn(this: *mut c_void, data: *mut c_void) -> HRESULT,
 }
 
-struct Api(*mut c_void);
+// The presenter calls the SDK's frame-type helper with this persistent context.
+// That helper reads only the interface pointer; Rust owns the live mode.
+#[repr(C)]
+struct Api(*mut c_void, bool, u32);
+const _: () = assert!(std::mem::size_of::<Api>() == 16);
+
 // SAFETY: a driver interface the SDK calls from the update, render and
 // present threads alike (its header takes no lock); mode changes are made
 // with GIVING held.
@@ -189,6 +194,9 @@ pub fn set(on: bool) {
 /// For the settings menu: how Anti-Lag 2 stands now. Empty while it runs;
 /// otherwise why it cannot, or where the last change went.
 pub fn status() -> String {
+    if crate::xefg::on() {
+        return "XeLL handles latency reduction while XeSS Frame Generation is active".into();
+    }
     if !wanted() {
         return String::new();
     }
@@ -219,7 +227,16 @@ pub(crate) fn mode_for(wanted: bool, generating: bool, paired: bool) -> u32 {
 /// [`frame_type`]). Off by default: `dlssfg`'s half-interval hold on
 /// `Shown::Kept` creates a positive feedback loop with `amdxc64.dll`'s
 /// pacer (~192 ms sleep clamp).
+static PROXY_BOUND: AtomicBool = AtomicBool::new(false);
+
 fn paired() -> bool {
+    if crate::fsrfg::proxy_requested() && !PROXY_BOUND.load(Relaxed) {
+        return false;
+    }
+    pairing_requested()
+}
+
+fn pairing_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_ANTILAG2_FG").is_ok_and(|v| v.trim() == "1"))
 }
@@ -237,6 +254,7 @@ fn generating() -> bool {
 }
 
 fn wanted() -> bool {
+    if crate::xefg::on() { return false; }
     WANTED.load(Relaxed)
 }
 
@@ -286,7 +304,7 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     if hr.is_err() || out.is_null() {
         return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
-    let api = Api(out);
+    let api = Api(out, false, 0);
     // The SDK's `Initialize`: off until the first `Update` turns it on.
     let hr = api.set_mode(MODE_OFF);
     if hr.is_err() {
@@ -389,10 +407,42 @@ fn record_delay(waited_us: u64, fg: bool) {
 /// pairing with frame generation is asked for: frame generation's signals
 /// are sent only then.
 fn running() -> Option<&'static Api> {
+    if crate::xefg::on() { return None; }
     if GIVEN.load(Relaxed) != MODE_ON || !paired() {
         return None;
     }
     api(false)
+}
+
+/// The SDK's DX12 swap chain forwards private data to its actual presenter.
+pub(crate) fn bind_fsr_presenter(chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> bool {
+    const KEY: GUID = GUID::from_u128(0x5083ae5b_8070_4fca_8ee5_3582dd367d13);
+    #[repr(C)]
+    struct PresenterData {
+        context: *const Api,
+        enabled: u8,
+        padding: [u8; 7],
+    }
+    if !wanted() || !pairing_requested() {
+        return false;
+    }
+    let Some(api) = api(false) else { return false };
+    let data = PresenterData { context: api, enabled: 1, padding: [0; 7] };
+    // SAFETY: DXGI copies the bytes; API is process-static.
+    let result = unsafe { chain.SetPrivateData(&KEY, std::mem::size_of_val(&data) as u32, (&raw const data).cast()) };
+    if result.is_ok() {
+        PROXY_BOUND.store(true, Relaxed);
+        tracing::info!("Anti-Lag 2: registered with AMD's FSR presenter");
+        true
+    } else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?result, "Anti-Lag 2: AMD FSR presenter registration failed"));
+        false
+    }
+}
+
+pub(crate) fn unbind_fsr_presenter() {
+    PROXY_BOUND.store(false, Relaxed);
 }
 
 /// The SDK's `MarkEndOfFrameRendering`: the title's frame is submitted and

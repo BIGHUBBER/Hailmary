@@ -36,6 +36,7 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+mod postfx;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -61,6 +62,8 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+mod xefg;
 mod fgcar;
 mod fsrfg;
 mod mvfg;

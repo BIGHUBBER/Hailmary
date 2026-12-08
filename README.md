@@ -136,6 +136,32 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 
 ---
 
+## Intel XeSS
+
+Set `LARP_XESS_PATH` to an absolute path to the folder containing Intel's XeSS SDK DLLs. Select **XeSS** as the upscaler in F10, or set `LARP_UPSCALER=xess` before launch. Super Resolution uses `libxess.dll`. If your launcher clears `LARP_*` variables, set these in its configuration block after the reset.
+
+For XeSS Frame Generation, place `libxess_fg.dll` and `libxell.dll` beside it and set `LARP_XESS_FG=2` before launch. Values 2 through 4 request a multiplier, capped by the device. XeSS FG takes over presentation when its swap chain initializes. It needs an external upscaler dispatch and a HUD-less frame. XeLL handles latency reduction while the Intel swap chain is active. The normal presentation path remains available if initialization fails.
+
+`LARP_PROMPTS=auto` chooses keyboard, PlayStation, or Xbox prompts from input activity when the title loads its icon movie. `playstation`, `keys`, and `xbox` select fixed styles.
+
+## Experimental AMD branch options
+
+Set these environment variables before launching. The new GPU paths are opt-in and still need in-game testing on AMD.
+
+| Option | Effect |
+| --- | --- |
+| `LARP_MESH_EXACT=1` | Uses the title's vertex and primitive counts for mesh shaders with a recognized allocation request and a single host wave. Other shaders keep their declared counts. |
+| `LARP_F16_NATIVE=1` | Uses shorter bit-exact narrowing in the emulated f32-to-f16 path. |
+| `LARP_FEED_MERGE=1` | Plans fed-heap uploads as disjoint spans before copy-queue submission. |
+| `LARP_BCPACK_AVX2=1` | Batches texture-decoder arithmetic on AVX2 CPUs. |
+| `LARP_JOIN_WAKE=report` or `1` | Reports task-graph stalls, or enables the worker wakeup. |
+| `LARP_RANGE_LOCK=report` or `1` | Reports overlapping allocator calls, or enables the lock. |
+| `LARP_VIEW_FINISH_GUARD=report` or `1` | Reports out-of-range view-finish accesses, or enables the guard. |
+| `LARP_FILES_BUFFERED=1` | Enables cached read-only title file opens. DirectStorage keeps its own flags. |
+| `LARP_WEATHER_FIX=1` | Enables the dynamic weather and season fixes for the supported title build. |
+| `LARP_NO_VIGNETTE=1`, `LARP_NO_AIM_VIGNETTE=1`, `LARP_NO_LENS_FLARE=1` | Disable the corresponding composite, camera, or lens effects. |
+| `LARP_LUMASHARPEN`, `LARP_VIBRANCE` | Set a luma sharpen strength from 0 to 3 or a vibrance adjustment from -1 to 1. Both default to 0. |
+
 ## Credits, Contributors & License
 
 ### Upstream Foundations
@@ -143,6 +169,9 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+
+- **Thanos Larp v5.5.1** (GPL-3.0) for the XeSS integrations, fixed-function draw-state cache, and live prompt approach.
+- **GIMZZY** (GimzzyLarp V4.0.4 modifications, Copyright (C) 2026 GIMZZY, GPL-3.0-or-later). Its ports retain credit to sov87 for dynamic weather, VIctory-xmem for the allocator lock, Darner and ZiZc3 for the effects, and Foxhound and DropItLikeItsHot for BCPack SIMD work.
 
 ### Community Contributors & Maintainers
 Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made LarpCity possible:

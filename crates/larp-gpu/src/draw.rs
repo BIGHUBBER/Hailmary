@@ -361,6 +361,16 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
+struct FixedHost {
+    topology: Option<u32>,
+    viewports: bool,
+    scissors: bool,
+    blend: bool,
+    stencil: bool,
+    depth: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
@@ -390,6 +400,7 @@ pub(crate) struct State {
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
+    fixed_host: FixedHost,
     topology_set: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
@@ -2437,6 +2448,7 @@ impl State {
             depth_state,
             targets_noted,
             topology,
+            fixed_host,
             topology_set,
             target_handles,
             depth_handle,
@@ -2498,6 +2510,7 @@ impl State {
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
+        *fixed_host = FixedHost::default();
         *topology_set = false;
         target_handles.reuse();
         *depth_handle = 0;
@@ -2605,6 +2618,8 @@ impl State {
             }
             t => t,
         };
+        if self.fixed_host.topology == Some(host) { return; }
+        self.fixed_host.topology = Some(host);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2926,28 +2941,38 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.fixed_host.viewports && viewports_eq(&self.viewports, viewports) { return; }
+        self.fixed_host.viewports = true;
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.fixed_host.scissors && self.scissors == rects { return; }
+        self.fixed_host.scissors = true;
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if self.fixed_host.blend && self.blend.map(|v| v.map(f32::to_bits)) == factor.map(|v| v.map(f32::to_bits)) { return; }
+        self.fixed_host.blend = true;
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.fixed_host.stencil && self.stencil == Some(reference) { return; }
+        self.fixed_host.stencil = true;
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if self.fixed_host.depth && self.depth_bounds.map(|v| v.map(f32::to_bits)) == Some([min.to_bits(), max.to_bits()]) { return; }
+        self.fixed_host.depth = true;
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2985,9 +3010,26 @@ impl State {
         self.set_again(list);
     }
 
+    /// After a draw recorded into `list`: where it was one of the title's
+    /// final composites, larp's picture pass on its first target
+    /// (`crate::postfx`), before the title draws anything more there.
+    fn after_composite(&mut self, list: &HostList) {
+        if !crate::postfx::on() {
+            return;
+        }
+        let composite = crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| crate::postfx::is_composite(s.shader.stage, &s.shader.hash)));
+        let Some(record) = self.target_views.first().copied().filter(|_| composite && self.target_views.len() == 1) else { return };
+        let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        if crate::postfx::record(list, target, record.desc()) {
+            self.after_foreign(list);
+        }
+    }
+
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        let previous = std::mem::take(&mut self.fixed_host);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3004,21 +3046,25 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
-        if !self.viewports.is_empty() {
+        if previous.viewports || !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.fixed_host.viewports = true;
         }
-        if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+        if previous.scissors || !self.scissors.is_empty() {
+            crate::draw::scissors(list, &self.scissors);
+            self.fixed_host.scissors = true;
         }
-        if let Some(factor) = self.blend {
-            crate::draw::blend_factor(list, Some(&factor));
+        if previous.blend || self.blend.is_some() {
+            crate::draw::blend_factor(list, self.blend.as_ref());
+            self.fixed_host.blend = true;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.fixed_host.stencil = true;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.fixed_host.depth = true;
         }
     }
 
@@ -6705,6 +6751,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.after_composite(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -7867,6 +7914,29 @@ impl CastUse {
 }
 
 /// Fixed-function state, straight onto the host list.
+#[inline]
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+#[test]
+fn cached_viewports_keep_exact_float_bits() {
+    let a = D3D12_VIEWPORT { TopLeftX: -0.0, Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() };
+    let mut b = a;
+    assert!(viewports_eq(&[a], &[b]));
+    b.TopLeftX = 0.0;
+    assert!(!viewports_eq(&[a], &[b]));
+    assert!(!viewports_eq(&[a], &[]));
+}
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -7894,11 +7964,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
 

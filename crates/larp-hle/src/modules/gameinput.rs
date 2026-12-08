@@ -297,6 +297,51 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+#[cfg(windows)]
+static PROMPT_MOUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn prompt_mouse_activity() {
+    if larp_game::prompts::hook::live() {
+        PROMPT_MOUSE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Relative mouse motion since the prompts last looked, in raw counts
+/// (|dx| + |dy|). Only a deliberate move switches the prompts to key caps:
+/// sensor jitter, a bumped desk or a pad's touchpad seen as a mouse do not.
+#[cfg(windows)]
+static PROMPT_MOTION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// When the current window of [`PROMPT_MOTION`] began ([`now`], microseconds).
+#[cfg(windows)]
+static PROMPT_MOTION_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Raw counts of motion within [`PROMPT_MOTION_WINDOW_US`] that count as using the mouse.
+#[cfg(windows)]
+const PROMPT_MOTION_LEAST: u32 = 60;
+#[cfg(windows)]
+const PROMPT_MOTION_WINDOW_US: u64 = 300_000;
+
+#[cfg(windows)]
+fn prompt_mouse_motion(dx: i32, dy: i32) {
+    if larp_game::prompts::hook::live() {
+        let counts = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        let t = now();
+        let total = if t.saturating_sub(PROMPT_MOTION_SINCE.load(Ordering::Relaxed)) > PROMPT_MOTION_WINDOW_US {
+            PROMPT_MOTION_SINCE.store(t, Ordering::Relaxed);
+            PROMPT_MOTION.store(counts, Ordering::Relaxed);
+            counts
+        } else {
+            PROMPT_MOTION.fetch_add(counts, Ordering::Relaxed).saturating_add(counts)
+        };
+        if total >= PROMPT_MOTION_LEAST {
+            PROMPT_MOTION.store(0, Ordering::Relaxed);
+            PROMPT_MOUSE.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -1024,6 +1069,16 @@ impl State {
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
+        #[cfg(windows)]
+        if !blocked && larp_game::prompts::hook::live() {
+            let mouse = PROMPT_MOUSE.swap(false, Ordering::Relaxed);
+            if let Some(slot) = pads.iter().position(|pad| pad.is_some_and(|p| p.pressed())) {
+                larp_game::prompts::hook::set_active(host::slot_is_playstation(slot).then_some(larp_game::prompts::Style::PlayStation));
+            } else if mouse::controls_mode() != mouse::ControlsMode::Pad && (mouse || !keys.is_empty()) {
+                larp_game::prompts::hook::set_active(Some(larp_game::prompts::Style::KeyCaps));
+            }
+        }
+
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
@@ -1783,6 +1838,10 @@ mod host {
 
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+
+    pub(super) fn slot_is_playstation(slot: usize) -> bool {
+        PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX
+    }
 
     fn ps_slot(slot: usize, id: u64) {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {

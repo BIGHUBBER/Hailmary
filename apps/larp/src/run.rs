@@ -148,40 +148,30 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
-    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        use larp_game::prompts::{self, Style};
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        if (matches!(asked, PromptsAsked::Auto | PromptsAsked::Forced(Style::KeyCaps)))
+            && larp_hle::modules::gameinput::mouse::mnk_enabled()
+        {
+            prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+        }
+        if let Some(b) = build {
+            // SAFETY: the mapped title build has not started running.
+            let result = unsafe {
+                match asked {
+                    // Picked once at boot and kept for the run: a screen keeps the icons it
+                    // loaded with, so switching live left screens with mixed styles.
+                    // A PlayStation pad: its symbols; an Xbox pad: the title's own; none: key caps.
+                    PromptsAsked::Auto => auto_prompt_style().map(|style| prompts::hook::install(&image, b.key_prompts, style)),
+                    PromptsAsked::Forced(style) => Some(prompts::hook::install(&image, b.key_prompts, style)),
+                    PromptsAsked::Xbox => None,
+                }
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
-            }
-            
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+            if let Some(result) = result {
+                match result {
+                    Ok(()) => println!("prompts        {asked:?}: hook placed"),
+                    Err(refused) => println!("prompts        {asked:?}: {refused}"),
                 }
             }
         }
@@ -277,6 +267,15 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: the title image is mapped and its code has not started yet.
+    unsafe {
+        larp_hle::graphnodes::install(&hash, image.base());
+        larp_hle::rangelock::install(&hash, image.base());
+    }
+    crate::weather::install(&hash, image.base())?;
+    if larp_game::hooks::hooks(&hash).is_some() {
+        crate::effects::install(image.base(), image.info().size_of_image as usize);
+    }
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -488,6 +487,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -748,7 +748,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
+/// The initial prompt style `LARP_PROMPTS=auto` picks: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
 /// prompts (`None`).

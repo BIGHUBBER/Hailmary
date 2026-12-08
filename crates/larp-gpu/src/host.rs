@@ -2973,6 +2973,8 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// Private composite-pass scratch, reused only after this list's last submission.
+    pub(crate) postfx_scratch: Mutex<Option<crate::postfx::Scratch>>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -7649,6 +7651,7 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                postfx_scratch: Mutex::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -7871,16 +7874,7 @@ impl Host {
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
+                crate::heapfeed::append_copies(&mut copies, queued, buffer);
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
@@ -11721,6 +11715,7 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
+        *self.postfx_scratch.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
 
@@ -14408,7 +14403,10 @@ unsafe impl Send for WaitableHandle {}
 unsafe impl Sync for WaitableHandle {}
 
 struct Presenter {
+    // Drop the returned DXGI proxy before its XeSS context.
     swap_chain: IDXGISwapChain3,
+    xefg: Option<crate::xefg::Running>,
+    fsr_proxy: Option<crate::fsrfg::Proxy>,
     waitable: Option<std::sync::Arc<WaitableHandle>>,
     width: u32,
     height: u32,
@@ -15834,7 +15832,7 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
+        if let Some(p) = presenter.as_mut()
             // IsWindow alone can succeed for a recycled handle.
             && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
@@ -15845,7 +15843,10 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if let Some(proxy) = &mut p.fsr_proxy {
+                proxy.disable(&p.swap_chain);
+            }
+            crate::dlssfg::release_swap_chain();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
@@ -15864,6 +15865,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(proxy) = &mut p.fsr_proxy {
+                proxy.disable(&p.swap_chain);
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -15897,12 +15901,21 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        if !streamline && p.xefg.is_none()
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now, p.fsr_proxy.as_mut())
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        if let Some(proxy) = &mut p.fsr_proxy {
+            proxy.disable(&p.swap_chain);
+        }
+        let xefg_active = p.xefg.is_some();
+        let captured_hudless = if xefg_active {
+            crate::hudless::presented(texture)
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -15956,10 +15969,21 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut plane_hudless = None;
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                }
+                if xefg_active && !over.is_empty() {
+                    if let Some(bare) = crate::xefg::hudless_like(&back) {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.ResourceBarrier(&[transition(&bare, crate::xefg::HUDLESS_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(&bare, &back);
+                        list.ResourceBarrier(&[transition(&bare, D3D12_RESOURCE_STATE_COPY_DEST, crate::xefg::HUDLESS_REST)]);
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        plane_hudless = Some(bare);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -15990,6 +16014,16 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            if let Some(xefg) = &mut p.xefg {
+                let single = captured_hudless.as_ref().filter(|bare| {
+                    let d = bare.GetDesc();
+                    over.is_empty() && whole && d.Format == format
+                        && d.Width == u64::from(width) && d.Height == height
+                });
+                let hudless = plane_hudless.as_ref().map(|bare| (bare, crate::xefg::HUDLESS_REST))
+                    .or_else(|| single.map(|bare| (bare, D3D12_RESOURCE_STATE_COPY_DEST)));
+                crate::xefg::tag(xefg, copy, hudless, [width, height]);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -16015,17 +16049,22 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
+                if let Some(xefg) = &p.xefg {
+                    crate::xefg::before_present(xefg);
+                } else if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], texture, over.is_empty());
-                } else {
+                } else if p.fsr_proxy.is_none() {
                     #[cfg(windows)]
                     {
                         crate::antilag::end_of_frame();
                         crate::antilag::frame_type(false);
                     }
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
-                if streamline {
+                let result = p.swap_chain.Present(0, present_flags());
+                presented(result);
+                if let Some(xefg) = &mut p.xefg {
+                    crate::xefg::after_present(xefg, result.is_ok());
+                } else if streamline {
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
@@ -16114,7 +16153,8 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let xefg_proxy = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc);
+            let proxied = xefg_proxy.is_none().then(|| crate::slfg::swap_chain_factory(&factory)).flatten().map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let create_direct = |desc: &DXGI_SWAP_CHAIN_DESC1| {
@@ -16122,29 +16162,53 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
                     .cast::<IDXGISwapChain3>()
             };
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
-                }
-                other => {
-                    if let Some(Err(e)) = other {
-                        crate::slfg::swap_chain_made(false, Some(&e));
+            let amd_proxy = if self.is_amd() && crate::fsrfg::proxy_requested() && xefg_proxy.is_none()
+                && proxied.as_ref().is_none_or(Result::is_err)
+            {
+                let queue = &self.queues[crate::queues::GRAPHICS];
+                match factory.cast::<IDXGIFactory>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|factory| crate::fsrfg::Proxy::make(&factory, queue, hwnd, &desc))
+                {
+                    Ok(proxy) => Some(proxy),
+                    Err(error) => {
+                        tracing::warn!(%error, "FSR frame generation: AMD swap chain unavailable; using LARP presentation");
+                        None
                     }
-                    if !allow_tearing && !crate::slfg::live() {
-                        WAITABLE.store(true, Ordering::Relaxed);
-                        desc.Flags = swap_chain_flags().0 as u32;
-                        match create_direct(&desc) {
-                            Ok(sc) => sc,
-                            Err(_) => {
-                                WAITABLE.store(false, Ordering::Relaxed);
+                }
+            } else {
+                None
+            };
+            let (swap_chain, xefg, fsr_proxy) = match (xefg_proxy, amd_proxy) {
+                (Some((chain, context)), _) => (chain, Some(context), None),
+                (None, Some((chain, proxy))) => (chain, None, Some(proxy)),
+                (None, None) => {
+                    let chain = match proxied {
+                        Some(Ok(swap_chain)) => {
+                            crate::slfg::swap_chain_made(true, None);
+                            swap_chain
+                        }
+                        other => {
+                            if let Some(Err(e)) = other {
+                                crate::slfg::swap_chain_made(false, Some(&e));
+                            }
+                            if !allow_tearing && !crate::slfg::live() {
+                                WAITABLE.store(true, Ordering::Relaxed);
                                 desc.Flags = swap_chain_flags().0 as u32;
+                                match create_direct(&desc) {
+                                    Ok(sc) => sc,
+                                    Err(_) => {
+                                        WAITABLE.store(false, Ordering::Relaxed);
+                                        desc.Flags = swap_chain_flags().0 as u32;
+                                        create_direct(&desc)?
+                                    }
+                                }
+                            } else {
                                 create_direct(&desc)?
                             }
                         }
-                    } else {
-                        create_direct(&desc)?
-                    }
+                    };
+                    (chain, None, None)
                 }
             };
             let waitable = if WAITABLE.load(Ordering::Relaxed) {
@@ -16216,6 +16280,8 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                xefg,
+                fsr_proxy,
                 waitable,
                 width,
                 height,
@@ -18324,6 +18390,7 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            postfx_scratch: Mutex::default(),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -18351,6 +18418,8 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            pipelines: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

@@ -58,11 +58,24 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
+/// darkening toward the screen's edges); see the file. Off, they apply to no program, so no
+/// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
+/// Ported from the newer public source tree (GPL-3.0-or-later), its `by_hash/no_vignette.rs`.
+const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+
+fn no_vignette() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let opt_in = if no_vignette() { NO_VIGNETTE } else { &[] };
     CODE.iter()
+        .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -588,6 +601,29 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each [`NO_VIGNETTE`] entry turns one `s_cmp_eq_u32 s11, 0` into `s_cmp_eq_u32 0, 0`, a
+    /// compare that always sets SCC, in a program no [`CODE`] entry touches (the newer source
+    /// tree's test, ported with the list).
+    #[test]
+    fn no_vignette_only_makes_the_strength_test_pass() {
+        let decode = |w: u32| {
+            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).expect("decodes").remove(0)
+        };
+        let title = decode(0xBF06_800B); // s_cmp_eq_u32 s11, 0
+        assert_eq!(title.name(), Some("s_cmp_eq_u32"));
+        for (i, r) in NO_VIGNETTE.iter().enumerate() {
+            assert_eq!((r.to - r.from, r.words.len()), (4, 1));
+            assert_eq!(r.from % 4, 0);
+            assert!(r.to <= r.len);
+            let ours = decode(r.words[0]);
+            assert_eq!((ours.encoding, ours.opcode), (title.encoding, title.opcode));
+            assert_eq!(r.words[0] & 0xFFFF, 0x8080, "both operands the inline constant 0");
+            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
+            assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
+        }
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy

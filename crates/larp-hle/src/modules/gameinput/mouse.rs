@@ -2100,6 +2100,67 @@ impl WheelQueue {
     }
 }
 
+// Menu clicks and scrolling are separate from gameplay bindings so a
+// paused click cannot become a trigger when the player resumes.
+static MENU_MOUSE: Mutex<MenuMouse> = Mutex::new(MenuMouse {
+    pressed: 0,
+    wheel: WheelQueue { rest: 0, events: VecDeque::new(), active: None, gap_until: None },
+});
+
+struct MenuMouse {
+    pressed: u32,
+    wheel: WheelQueue,
+}
+
+impl MenuMouse {
+    fn poll(&mut self, now: Instant) -> u32 {
+        std::mem::take(&mut self.pressed)
+            | match self.wheel.poll(now) {
+                Some(1) => UP,
+                Some(-1) => DOWN,
+                _ => 0,
+            }
+    }
+}
+
+fn clear_menu_mouse() {
+    let mut mouse = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    mouse.pressed = 0;
+    mouse.wheel = WheelQueue::default();
+}
+
+#[cfg(windows)]
+fn menu_mouse_message(message: u32, wparam: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let button = match message {
+        wm::WM_LBUTTONDOWN => A,
+        wm::WM_RBUTTONDOWN => B,
+        wm::WM_XBUTTONDOWN if wparam >> 16 == 1 => LEFT_SHOULDER,
+        wm::WM_XBUTTONDOWN if wparam >> 16 == 2 => RIGHT_SHOULDER,
+        wm::WM_MOUSEWHEEL => {
+            let delta = i32::from((wparam >> 16) as i16);
+            MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).wheel.scroll(delta);
+            return true;
+        }
+        _ => return false,
+    };
+    MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).pressed |= button;
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn menu_clicks_are_consumed_once_and_scroll_has_a_release_gap() {
+    let now = Instant::now();
+    let mut mouse = MenuMouse { pressed: A | B, wheel: WheelQueue::default() };
+    mouse.wheel.scroll(2 * WHEEL_DELTA);
+    assert_eq!(mouse.poll(now), A | B | UP);
+    assert_eq!(mouse.poll(now), UP);
+    let release = now + Duration::from_millis(WHEEL_PRESS_MS);
+    assert_eq!(mouse.poll(release), 0);
+    assert_eq!(mouse.poll(release + Duration::from_millis(WHEEL_GAP_MS)), UP);
+}
+
 static WHEEL_QUEUE: Mutex<WheelQueue> = Mutex::new(WheelQueue {
     rest: 0,
     events: VecDeque::new(),
@@ -2123,6 +2184,7 @@ fn poll_wheel_dir(now: Instant) -> Option<i8> {
 }
 
 pub(super) fn discard_motion() {
+    clear_menu_mouse();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     clear_wheel_queue();
@@ -2397,12 +2459,18 @@ pub fn handle_window_message(
     };
     let menu_open = crate::settings::is_open();
     if menu_open {
+        clear_menu_mouse();
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
+    }
+    if !menu_open && matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL)
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        super::prompt_mouse_activity();
     }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
@@ -2442,6 +2510,17 @@ pub fn handle_window_message(
         }
     }
 
+    if !on_map
+        && !menu_open
+        && MENU_OPEN_HINT.load(Ordering::Relaxed)
+        && super::maps_keys()
+        && !REBIND_CAPTURING.load(Ordering::Relaxed)
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+        && menu_mouse_message(message, wparam)
+    {
+        return true;
+    }
+
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
             if CAPTURED.load(Ordering::Relaxed) {
@@ -2454,6 +2533,7 @@ pub fn handle_window_message(
             MENU_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
+            clear_menu_mouse();
             set_capture(hwnd, false);
             false
         }
@@ -2463,6 +2543,7 @@ pub fn handle_window_message(
                 MENU_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                clear_menu_mouse();
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
                 clip_cursor_to_client_center(hwnd);
@@ -2643,6 +2724,7 @@ pub fn handle_window_message(
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
+                            super::prompt_mouse_motion(m.lLastX, m.lLastY);
                             crate::vehicle::note_mouse_motion();
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
@@ -3215,7 +3297,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let settings_open = crate::settings::is_open();
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
-    MENU_OPEN_HINT.store(crate::mousehook::is_menu_or_paused(), Ordering::Relaxed);
+    let title_menu = crate::mousehook::is_menu_or_paused();
+    if MENU_OPEN_HINT.swap(title_menu, Ordering::Relaxed) != title_menu || map_open || settings_open {
+        clear_menu_mouse();
+    }
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
@@ -3291,6 +3376,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         eval_buttons_with_seat(&cfg, keys, mb, seat, driving, cinematic, direct_active)
     };
+
+    if title_menu && !map_open && !settings_open {
+        buttons |= MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).poll(now);
+    }
 
     // Seat-specific vehicle bindings.
     let held_opt = |vk: u8| vk != 0 && bound_vk_held(keys, mb, vk);

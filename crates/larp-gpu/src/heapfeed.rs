@@ -2058,6 +2058,23 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
+mod merge;
+
+pub(crate) fn append_copies<'a>(copies: &mut Vec<CopyRef<'a>>, queued: &'a [Queued], buffer: &'a ID3D12Resource) {
+    if merge::enabled() {
+        copies.extend(merge::plan(queued, buffer));
+    } else {
+        copies.extend(queued.iter().map(|q| CopyRef {
+            class: CopyClass::Heap,
+            to: buffer,
+            from: &q.buffer,
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        }));
+    }
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
@@ -2079,17 +2096,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
+    let mut copies = Vec::with_capacity(queued.len());
+    append_copies(&mut copies, &queued, &buffer);
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

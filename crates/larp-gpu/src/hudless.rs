@@ -72,7 +72,7 @@ pub(crate) fn wanted() -> bool {
         }
     }
     !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0
+        && (crate::xefg::requested() || crate::dlssfg::generated_each() != 0
             || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
@@ -328,8 +328,9 @@ fn hero_scissor(shown: usize, scissors: &[RECT]) {
 /// its last present — a cinematic's bars, which stay the clear colour on
 /// the title's picture — for the frames generated from it to repaint.
 /// The recorded scissors are drained; empty where they covered the whole
-/// texture (no bars).
-pub(crate) fn take_bars(shown: usize, size: [u32; 2]) -> Vec<RECT> {
+/// texture (no bars). Also returns the scene rectangle when the scissors
+/// cover a single rectangular region that FSR can interpolate.
+pub(crate) fn take_bars(shown: usize, size: [u32; 2]) -> (Vec<RECT>, Option<[i32; 4]>) {
     let scissors = {
         let mut bars = lock(&BARS);
         let mut out = Vec::new();
@@ -344,13 +345,56 @@ pub(crate) fn take_bars(shown: usize, size: [u32; 2]) -> Vec<RECT> {
         out
     };
     if scissors.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let bars = complement(&scissors, size);
-    if !bars.is_empty() {
-        HUD_COUNTS[HUD_BAR_FRAMES].fetch_add(1, Ordering::Relaxed);
+    if bars.is_empty() {
+        return (bars, None);
     }
-    bars
+    HUD_COUNTS[HUD_BAR_FRAMES].fetch_add(1, Ordering::Relaxed);
+    let rect = generation_rect(&scissors, &bars, size);
+    (bars, rect)
+}
+
+fn generation_rect(scissors: &[RECT], bars: &[RECT], [width, height]: [u32; 2]) -> Option<[i32; 4]> {
+    let (width, height) = (width as i32, height as i32);
+    let mut bounds = RECT { left: width, top: height, right: 0, bottom: 0 };
+    for sc in scissors {
+        let (left, top) = (sc.left.max(0), sc.top.max(0));
+        let (right, bottom) = (sc.right.min(width), sc.bottom.min(height));
+        if left < right && top < bottom {
+            bounds.left = bounds.left.min(left);
+            bounds.top = bounds.top.min(top);
+            bounds.right = bounds.right.max(right);
+            bounds.bottom = bounds.bottom.max(bottom);
+        }
+    }
+    let (scene_width, scene_height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    if scene_width <= 0 || scene_height <= 0 {
+        return None;
+    }
+    // The complement has disjoint rectangles. If the scene's bounding box
+    // includes a hole or a gap between scissors, FSR cannot use it as one rect.
+    let bar_area: i64 = bars.iter().map(|r| i64::from(r.right - r.left) * i64::from(r.bottom - r.top)).sum();
+    let covered = i64::from(width) * i64::from(height) - bar_area;
+    (covered == i64::from(scene_width) * i64::from(scene_height))
+        .then_some([bounds.left, bounds.top, scene_width, scene_height])
+}
+
+#[cfg(test)]
+#[test]
+fn generation_rectangle_requires_a_solid_scene_inside_the_texture() {
+    let size = [1920, 1080];
+    let left = RECT { left: -12, top: 120, right: 960, bottom: 960 };
+    let right = RECT { left: 960, top: 120, right: 1940, bottom: 960 };
+    let adjacent = [left, right];
+    assert_eq!(generation_rect(&adjacent, &complement(&adjacent, size), size), Some([0, 120, 1920, 840]));
+
+    let separated = [left, RECT { left: 1000, ..right }];
+    assert_eq!(generation_rect(&separated, &complement(&separated, size), size), None);
+
+    let outside = [RECT { top: 1080, bottom: 1200, ..right }];
+    assert_eq!(generation_rect(&outside, &complement(&outside, size), size), None);
 }
 
 /// What of `size` ([width, height]) the `scissors` do not cover, as

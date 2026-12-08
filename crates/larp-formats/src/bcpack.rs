@@ -48,10 +48,13 @@ const NONE: i16 = -1;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 3] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack/avx2.rs"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -649,15 +652,21 @@ impl Lane {
         }
     }
 
-    /// Branchless rANS symbol decode for `x > LOW`.
+    /// Finds the decode parameters for a slot.
     #[inline(always)]
-    fn decode_symbol(model: &ModelTable, x: u32) -> (u8, u32) {
-        let slot16 = x as u16;
+    fn bucket(model: &ModelTable, slot16: u16) -> &BucketEntry {
         let mut b = usize::from(model.window[(slot16 >> 8) as usize]) & 15;
         while model.buckets[b].last_slot < slot16 {
             b = (b + 1) & 15;
         }
-        let entry = &model.buckets[b];
+        &model.buckets[b]
+    }
+
+    /// Branchless rANS symbol decode for `x > LOW`.
+    #[inline(always)]
+    fn decode_symbol(model: &ModelTable, x: u32) -> (u8, u32) {
+        let slot16 = x as u16;
+        let entry = Self::bucket(model, slot16);
         let offset = u32::from(slot16).wrapping_sub(u32::from(entry.eff_start));
         let q = ((u64::from(offset) * entry.recip) >> 32) as u32;
         let sym = (u32::from(entry.base_sym) + q) as u8;
@@ -787,6 +796,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     let final_strip = records.len() * PER == lanes[0].remaining + usize::from(lanes[0].out >= 0);
     let mut slots = 0u32;
     let mut idle = 0;
+    #[cfg(target_arch = "x86_64")]
+    let vectorized = avx2::enabled();
     loop {
         // Inside payloads, neither headers nor flush transitions can occur
         // for min(left, remaining) - 1 rounds. Fuse the two phases per lane
@@ -803,6 +814,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
         while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
             let mut taken = 0;
             let mut progress = false;
+            #[cfg(target_arch = "x86_64")]
+            let mut active = 0u32;
             for (j, lane) in lanes.iter_mut().enumerate() {
                 let bit = 1u32 << j;
                 let need = lane.latch < 0;
@@ -830,6 +843,12 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
                     if x as u16 == 0 {
                         return Err(Error("unused rANS slot"));
                     }
+                    #[cfg(target_arch = "x86_64")]
+                    if vectorized {
+                        lane.x = x;
+                        active |= bit;
+                        continue;
+                    }
                     let (sym, next) = Lane::decode_symbol(&t.models[usize::from(lane.model)], x);
                     lane.x = next;
                     lane.out = i16::from(sym);
@@ -837,6 +856,12 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
                 } else {
                     lane.x = x;
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if vectorized && active != 0 {
+                // SAFETY: enabled() checks AVX2 support. All active lanes have
+                // a validated slot and room for one more symbol.
+                unsafe { avx2::decode(t, lanes, active) };
             }
             *src_pos += taken;
             if slots == (1 << LANES) - 1 {

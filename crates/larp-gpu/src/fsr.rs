@@ -570,6 +570,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
+                frame_ms: title.frame_ms,
                 reset: title.reset != 0,
                 planes: title.planes,
                 fov: title.fov,

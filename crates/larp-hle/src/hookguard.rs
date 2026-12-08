@@ -226,6 +226,9 @@ pub fn start() {
 /// exit, when the title's main returns, and at the lifecycle end (a closed
 /// window, `LARP_EXIT_AFTER` / `LARP_EXIT_WHEN`).
 pub fn exit_summary() {
+    crate::graphnodes::at_exit();
+    crate::joinwake::at_exit();
+    crate::rangelock::at_exit();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, Relaxed) {
         return;

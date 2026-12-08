@@ -1144,6 +1144,8 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    mesh_plan: Option<super::meshexact::Plan>,
+    mesh_counts: Option<(V, V)>,
 }
 
 /// How 16-bit float results are rounded (`MODE` bits 3:2): default nearest even
@@ -3500,7 +3502,14 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            // The console uses a scalar allocation request. Restrict exact counts
+            // to a single host wave, where the scalar values are group-uniform.
+            if super::meshexact::enabled() && ms.threads <= s.wave_size.unwrap_or(32) {
+                let blocks = x.io.exports.iter().map(|e| e.site.0).collect();
+                mesh_plan = super::meshexact::plan(p, &blocks, GS_ALLOC_REQ).ok();
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3688,6 +3697,8 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Round16::Default,
             ray_queries: HashMap::new(),
+            mesh_plan,
+            mesh_counts: None,
         }
     }
 
@@ -4442,6 +4453,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at();
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -5749,6 +5763,76 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SHORT.get_or_init(|| std::env::var_os("LARP_F16_NATIVE").is_some_and(|v| v == "1")) {
+            self.f16_short(f, rtz)
+        } else {
+            self.f16_bits_emulated(f, rtz)
+        }
+    }
+
+    /// [`Self::f16_bits_emulated`]'s result by a shorter sequence of operations D3D fixes
+    /// exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui` of an
+    /// integer under 2^11). Normal halves use integer rounding. Subnormal
+    /// halves use the exact product `|x| * 2^24`.
+    fn f16_short(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // Normal halves: the exponent rebased, the mantissa rounded (not for exact ones).
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let normal = if rtz {
+            self.s.m.bin(c, Bin::LShr, rebased, k13)
+        } else {
+            let one = k(self, 1);
+            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let half = k(self, 0xFFF);
+            let up = self.s.m.bin(c, Bin::Add, rebased, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::LShr, up, k13)
+        };
+        let inf = k(self, 0x7C00);
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let infinity = k(self, 0x7F80_0000);
+        let normal = if rtz {
+            // An overflow is the largest half toward zero; an infinity stays one.
+            let big = k(self, 0x7BFF);
+            let normal = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, normal)
+        } else {
+            // (to nearest an infinity is past the largest half too)
+            self.s.m.select(c, over, inf, normal)
+        };
+        // Below the smallest normal half: |x| * 2^24 (exact: the exponent field moved up by
+        // 24), rounded to an integer, is the half's bits; an f32 denormal gives 0.
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        // NaN: the top of its payload, quieted (as the emulation, as RDNA2 converts).
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    fn f16_bits_emulated(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -7028,14 +7112,41 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        let e = self.s.entry;
+        if let Some(plan) = self.mesh_plan {
+            if self.inner.get(plan.block).copied().flatten().is_none() && self.all_lanes(plan.block) {
+                return Ok(());
+            }
+            self.mesh_plan = None;
+        }
+        let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
+        self.set_mesh_counts(mesh, v, p, false);
+        Ok(())
+    }
+
+    fn mesh_counts_at(&mut self) {
+        let plan = self.mesh_plan.expect("mesh count plan");
+        let mesh = self.s.mesh.expect("mesh shader");
+        let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
+        if let (Ok(v), Ok(p)) = (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
+            let c = self.cur;
+            let v_in = self.s.m.cmp(c, pred::IULT, v, mv);
+            let v = self.s.m.select(c, v_in, v, mv);
+            let p_in = self.s.m.cmp(c, pred::IULT, p, mp);
+            let p = self.s.m.select(c, p_in, p, mp);
+            let z = self.s.m.i32(0);
+            let empty = self.s.m.cmp(c, pred::EQ, v, z);
+            let p = self.s.m.select(c, empty, z, p);
+            self.mesh_counts = Some((v, p));
+            self.set_mesh_counts(mesh, v, p, true);
+        } else {
+            self.set_mesh_counts(mesh, mv, mp, false);
+        }
+    }
+
+    fn set_mesh_counts(&mut self, mesh: super::shader::Mesh, v: V, p: V, exact: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.s.op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -7051,7 +7162,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (exact || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -7064,7 +7175,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -16195,6 +16305,8 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let count = self.mesh_counts.map(|(v, p)| if primitive { p } else { v });
+            let mesh_guard = self.mesh_output_guard(flat, mesh_guard, count);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -16255,6 +16367,15 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn mesh_output_guard(&mut self, flat: V, guard: Option<V>, count: Option<V>) -> Option<V> {
+        let Some(count) = count else { return guard };
+        let inside = self.s.m.cmp(self.cur, pred::IULT, flat, count);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+            None => inside,
+        })
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
@@ -16276,6 +16397,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = self.mesh_output_guard(flat, guard, self.mesh_counts.map(|(_, p)| p));
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -16295,6 +16417,10 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            if let Some((v, _)) = self.mesh_counts {
+                let past = self.s.m.cmp(c, pred::IUGE, i, v);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
