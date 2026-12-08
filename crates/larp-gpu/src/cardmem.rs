@@ -289,20 +289,29 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
-/// at or under the target: 64 of them, 4 GiB of a pool.
+/// at or under the target on cards with a budget above 8 GiB: 64 of them.
 pub(crate) const SPARES_ROOM: usize = 64;
 /// The same while the use is over the target, or the system reports no
-/// figures.
+/// figures, on cards with a budget above 8 GiB.
 pub(crate) const SPARES_TIGHT: usize = 2;
+/// On cards with a DXGI local-memory budget of 8 GiB or less, keep at most
+/// one empty heap per texture pool under target and none over target. This
+/// returns unused pool memory to WDDM sooner instead of pinning it while the
+/// card is already under pressure.
+pub(crate) const SPARES_SMALL_ROOM: usize = 1;
+pub(crate) const SPARES_SMALL_TIGHT: usize = 0;
 
-/// How many empty heaps each of the streamed textures' pools keeps, by the
-/// card's memory: [`SPARES_ROOM`] with the use at or under the target (the
-/// kept heaps are in the use, so they go as soon as it passes), else
-/// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
-/// `keep_spares`), the one place the layer reads the use against the
-/// target once a frame.
+/// How many empty heaps each of the streamed textures' pools keeps. Small
+/// budgets use SPARES_SMALL_ROOM / SPARES_SMALL_TIGHT; larger budgets keep
+/// SPARES_ROOM / SPARES_TIGHT. With no figures, use the cautious larger-card
+/// pressure count. The allocator is told at each memory look
+/// (crate::texheap keep_spares), once per frame.
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    const SMALL_CARD: u64 = 8 << 30;
     match figures {
+        Some(f) if f.budget <= SMALL_CARD => {
+            if f.used <= f.target() { SPARES_SMALL_ROOM } else { SPARES_SMALL_TIGHT }
+        }
         Some(f) if f.used <= f.target() => SPARES_ROOM,
         _ => SPARES_TIGHT,
     }
@@ -489,7 +498,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Figures, SPARES_ROOM, SPARES_SMALL_ROOM, SPARES_SMALL_TIGHT, SPARES_TIGHT, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -529,11 +538,24 @@ mod tests {
     }
 
     #[test]
-    fn a_small_card_follows_its_own_target() {
-        let f = figures(4 * GB, 3 * GB);
-        assert!(3 * GB < f.unwrap().target());
-        assert_eq!(spare_blocks(f), SPARES_ROOM);
-        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
+    fn small_cards_keep_one_spare_under_target_and_none_over_target() {
+        let f4 = figures(4 * GB, 3 * GB);
+        assert!(3 * GB < f4.unwrap().target());
+        assert_eq!(spare_blocks(f4), SPARES_SMALL_ROOM);
+        assert_eq!(spare_blocks(figures(4 * GB, f4.unwrap().target() + 1)), SPARES_SMALL_TIGHT);
+
+        let f8 = figures(8 * GB, 6 * GB);
+        assert_eq!(spare_blocks(f8), SPARES_SMALL_ROOM);
+        assert_eq!(spare_blocks(figures(8 * GB, f8.unwrap().target())), SPARES_SMALL_ROOM);
+        assert_eq!(spare_blocks(figures(8 * GB, f8.unwrap().target() + 1)), SPARES_SMALL_TIGHT);
+    }
+
+    #[test]
+    fn spare_policy_switches_above_the_8_gib_budget_boundary() {
+        let budget = 8 * GB + 1;
+        let target = figures(budget, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(budget, target)), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(budget, target + 1)), SPARES_TIGHT);
     }
 }
 
