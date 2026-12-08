@@ -600,6 +600,13 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Whether geometry mapping needs an explicit copy-queue wait. Unmaps already wait in
+/// `Host::tiles_send(true)`, and are sent before maps on the same graphics queue.
+#[inline]
+fn needs_geometry_copy_wait(geometry_any: bool, has_maps: bool, has_unmaps: bool) -> bool {
+    geometry_any && has_maps && !has_unmaps
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
@@ -622,6 +629,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // Whether this batch maps or unmaps any geometry chunk, for copy-queue ordering.
+    let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -635,6 +644,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -660,6 +670,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                     continue;
                 }
                 let Some(k) = e.chunks.remove(&c) else { continue };
+                geometry_any |= e.class == Class::Geometry;
                 let tiles = (e.chunk / TILE) as u32;
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
@@ -675,6 +686,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_any |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -697,6 +709,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
         });
         NEXT_IDLE_US.store(next_idle, Ordering::Release);
+    }
+    // `tiles_send(true)` already waits for the copy queue before any unmaps.
+    // When this batch only maps streamed geometry, add the same ordering here:
+    // D3D12 forbids remapping a tiled resource while another queue writes it.
+    if needs_geometry_copy_wait(geometry_any, !maps.is_empty(), !unmaps.is_empty()) {
+        host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -833,7 +851,16 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod tests {
-    use super::coalesce_runs;
+    use super::{coalesce_runs, needs_geometry_copy_wait};
+
+    #[test]
+    fn geometry_maps_wait_for_copies_unless_an_unmap_already_orders_the_batch() {
+        assert!(needs_geometry_copy_wait(true, true, false));
+        assert!(!needs_geometry_copy_wait(false, true, false));
+        assert!(!needs_geometry_copy_wait(true, false, true));
+        assert!(!needs_geometry_copy_wait(true, true, true));
+        assert!(!needs_geometry_copy_wait(false, false, false));
+    }
 
     #[test]
     fn coalesce_runs_merges_contiguous_null_and_heap_tiles() {
