@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, feat/rx6600xt-optimization]
   pull_request:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, feat/rx6600xt-optimization]
   merge_group:
     branches: [main]
 
