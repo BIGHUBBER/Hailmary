@@ -136,6 +136,10 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 
 ---
 
+## FSR 4 frame generation on AMD's swap chain
+
+`LARP_FSR_FG_PROXY=1` presents FSR frame generation through AMD's own frame-generation swap chain, which handles pacing. With it, `LARP_FSR_FG_VERSION=4.0.2` selects FSR 4's frame generation. On cards where the runtime refuses that version, LARP falls back to FSR 3.1's frame generation automatically. The swap chain itself stays on AMD's 3.1 presenter by default. `LARP_FSR_FG_SWAPCHAIN_VERSION=4.0` requests the 4.0 presenter instead. LARP's car and screen-edge fixes (`LARP_FG_CAR_FIX`) apply only to FSR 3.1's frame generation. The release launcher (`bin\launch.ps1`) turns on the AMD swap chain, FSR 4 frame generation, and Anti-Lag 2 frame-generation signals (`LARP_ANTILAG2_FG=1`).
+
 ## Intel XeSS
 
 Set `LARP_XESS_PATH` to an absolute path to the folder containing Intel's XeSS SDK DLLs. Select **XeSS** as the upscaler in F10, or set `LARP_UPSCALER=xess` before launch. Super Resolution uses `libxess.dll`. If your launcher clears `LARP_*` variables, set these in its configuration block after the reset.

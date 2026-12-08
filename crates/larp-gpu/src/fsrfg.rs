@@ -372,9 +372,17 @@ impl Proxy {
         ffx::prepare(ffx::Library::Amd)?;
         let api = ffx::api(ffx::Library::Amd).ok_or("no AMD FidelityFX runtime")?;
         let offered = ffx::versions(ffx::Library::Amd, CREATE_SWAP_CHAIN);
-        // Use the mature 3.1 presenter for the first paired build. The 4.0
-        // presenter has a reported device removal on this adapter family.
-        let Some((id, name)) = offered.iter().find(|(_, name)| name.starts_with("3.1.")) else {
+        // The mature 3.1 presenter by default: the 4.0 presenter has a reported
+        // device removal on this adapter family. `LARP_FSR_FG_SWAPCHAIN_VERSION`
+        // (as `4.0`) asks for another; one not offered keeps 3.1.
+        let asked = std::env::var("LARP_FSR_FG_SWAPCHAIN_VERSION").ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"));
+        tracing::info!(offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), asked = ?asked,
+            "FSR frame generation: AMD swap chain versions");
+        let found = asked.as_deref().and_then(|a| offered.iter().find(|(_, name)| name.contains(a)))
+            .or_else(|| offered.iter().find(|(_, name)| name.starts_with("3.1.")));
+        let Some((id, name)) = found else {
             return Err(format!("AMD's 3.1 swap chain is unavailable; offered {offered:?}"));
         };
         let mut version = CreateVersion { header: Header::new(SWAP_CHAIN_VERSION), version: make_version(4, 0, 0) };
@@ -602,10 +610,17 @@ impl Context {
             Ok((result, handle))
         };
         // AMD's runtime only: DittoSR's answers no version query.
-        let pinned = if with_proxy {
+        // With AMD's swap chain: the version `LARP_FSR_FG_VERSION` pins (FSR 4's frame
+        // generation, as `4.0.2`), else 3.1; a refused pin falls back to 3.1 below.
+        let proxy_fallback = if with_proxy {
             Some(ffx::versions(library, ffx::CREATE_FRAMEGENERATION)
                 .into_iter().find(|(_, name)| name.starts_with("3.1."))
-                .ok_or("no AMD 3.1 frame-generation effect for the 3.1 swap chain")?)
+                .ok_or("no AMD 3.1 frame-generation effect for the AMD swap chain")?)
+        } else {
+            None
+        };
+        let pinned = if with_proxy {
+            pinned_version(library).or_else(|| proxy_fallback.clone())
         } else if library == ffx::Library::Amd {
             pinned_version(library)
         } else {
@@ -613,10 +628,20 @@ impl Context {
         };
         let make = || -> Result<(u32, ffx::Context), String> {
             let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-            if !with_proxy && pinned.is_some() && (result != OK || handle.is_null()) {
-                // The pin refused: the runtime's own pick, as without the switch.
-                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-                (result, handle) = create(None)?;
+            if result != OK || handle.is_null() {
+                if !with_proxy && pinned.is_some() {
+                    // The pin refused: the runtime's own pick, as without the switch.
+                    tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+                    (result, handle) = create(None)?;
+                } else if let (Some((asked_id, asked)), Some((id, name))) = (&pinned, &proxy_fallback) {
+                    if asked_id != id {
+                        tracing::warn!(result, asked = %asked, fallback = %name,
+                            "FSR frame generation: the AMD swap chain refused the pinned effect; made with 3.1 instead");
+                        (result, handle) = create(Some(*id))?;
+                    }
+                }
+            } else if let (true, Some((_, name))) = (with_proxy, &pinned) {
+                tracing::info!(version = %name, "FSR frame generation: effect made for the AMD swap chain");
             }
             Ok((result, handle))
         };
