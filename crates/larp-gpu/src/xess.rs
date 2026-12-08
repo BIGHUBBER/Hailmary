@@ -120,29 +120,40 @@ static VERSION: OnceLock<String> = OnceLock::new();
 /// The quality mode of the last context made.
 static MODE: Mutex<Option<&'static str>> = Mutex::new(None);
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+/// Resolve one SDK component from the configured directory or the install.
+pub(crate) fn sdk_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let path = if let Some(folder) = std::env::var_os("LARP_XESS_PATH").filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(folder).join(name)
+    } else {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("XeSS: executable path unavailable ({e})"))?;
+        let bin = exe
+            .parent()
+            .ok_or("XeSS: executable has no parent directory")?;
+        let nested = bin.join("xess").join(name);
+        if nested.is_file() {
+            nested
+        } else {
+            bin.join(name)
+        }
+    };
+    path.canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Loads `libxess.dll` from `LARP_XESS_PATH`. Ok: the line to print; Err: why XeSS is not used.
+/// Loads XeSS Super Resolution and probes the host D3D12 device.
 pub fn prepare() -> Result<String, String> {
     PREPARED.get_or_init(load).clone()
 }
 
 fn load() -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    let folder = std::env::var("LARP_XESS_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_XESS_PATH unset (the folder of libxess.dll)")?;
-    let path = std::path::Path::new(folder.trim())
-        .join("libxess.dll")
-        .canonicalize()
-        .map_err(|e| format!("XeSS DLL: {e}"))?;
-    let path = path.to_string_lossy();
-    let w = wide(&path);
+    let path = sdk_path("libxess.dll")?;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let path = path.display();
     // SAFETY: a terminated path; the altered search finds the DLL's own neighbours.
     let module = unsafe {
         LoadLibraryExW(

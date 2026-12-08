@@ -193,16 +193,9 @@ fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    let dir = std::env::var("LARP_XESS_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_XESS_PATH unset")?;
     let open = |name: &str| -> Result<_, String> {
         use std::os::windows::ffi::OsStrExt;
-        let path = std::path::Path::new(dir.trim())
-            .join(name)
-            .canonicalize()
-            .map_err(|e| format!("{name}: {e}"))?;
+        let path = crate::xess::sdk_path(name)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a terminated path.
         let module =
