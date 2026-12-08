@@ -16017,6 +16017,12 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], texture, over.is_empty());
+                } else {
+                    #[cfg(windows)]
+                    {
+                        crate::antilag::end_of_frame();
+                        crate::antilag::frame_type(false);
+                    }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

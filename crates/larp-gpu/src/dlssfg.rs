@@ -2237,10 +2237,6 @@ pub(crate) fn present(
     if each == 0 {
         return false;
     }
-    // The title's frame is submitted; what follows presents it and the
-    // frames generated from it (the SDK's `MarkEndOfFrameRendering`).
-    #[cfg(windows)]
-    crate::antilag::end_of_frame();
     let generator = target.0;
     let catch_up_kept = {
         let Some(p) = presenting.as_mut() else { return false };
@@ -2671,6 +2667,8 @@ pub(crate) fn present(
         let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, Shown::Kept));
         drop(p_lock);
         if let Some(sc) = sc {
+            #[cfg(windows)]
+            crate::antilag::end_of_frame();
             present_swap_chain(&sc, false);
         }
         return true;
@@ -2696,6 +2694,11 @@ pub(crate) fn present(
     });
     drop(p_lock);
     if let Some(sc) = sc {
+        // Under `PRESENT_CHAIN`: the previous frame's `Shown::Kept` (real)
+        // present has already completed, so `MarkEndOfFrameRendering` pairs
+        // cleanly with this frame's interpolated + real presents.
+        #[cfg(windows)]
+        crate::antilag::end_of_frame();
         present_swap_chain(&sc, true);
     }
     drop(_chain);
