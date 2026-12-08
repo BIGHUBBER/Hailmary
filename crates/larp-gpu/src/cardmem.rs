@@ -294,7 +294,7 @@ pub(crate) const SPARES_ROOM: usize = 64;
 /// The same while the use is over the target, or the system reports no
 /// figures, on cards with a budget above 8 GiB.
 pub(crate) const SPARES_TIGHT: usize = 2;
-/// On cards with a DXGI local-memory budget of 8 GiB or less, keep at most
+/// On cards with an effective DXGI memory budget of 8 GiB or less, keep at most
 /// one empty heap per texture pool under target and none over target. This
 /// returns unused pool memory to WDDM sooner instead of pinning it while the
 /// card is already under pressure.
