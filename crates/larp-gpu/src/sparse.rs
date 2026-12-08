@@ -712,7 +712,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     // `tiles_send(true)` already waits for the copy queue before any unmaps.
     // When this batch only maps streamed geometry, add the same ordering here:
-    // D3D12 forbids remapping a tiled resource while another queue writes it.
+    // the D3D12 debug layer warns this can race (message 1047).
     if needs_geometry_copy_wait(geometry_any, !maps.is_empty(), !unmaps.is_empty()) {
         host.tiles_behind_copies();
     }
