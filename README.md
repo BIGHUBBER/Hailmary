@@ -140,9 +140,24 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 
 `LARP_FSR_FG_PROXY=1` presents FSR frame generation through AMD's own frame-generation swap chain, which handles pacing. With it, `LARP_FSR_FG_VERSION=4.0.2` selects FSR 4's frame generation. On cards where the runtime refuses that version, LARP falls back to FSR 3.1's frame generation automatically. The swap chain itself stays on AMD's 3.1 presenter by default. `LARP_FSR_FG_SWAPCHAIN_VERSION=4.0` requests the 4.0 presenter instead. LARP's car and screen-edge fixes (`LARP_FG_CAR_FIX`) apply only to FSR 3.1's frame generation. The release launcher (`bin\launch.ps1`) turns on the AMD swap chain, FSR 4 frame generation, and Anti-Lag 2 frame-generation signals (`LARP_ANTILAG2_FG=1`).
 
+## Recommended graphics settings (AMD build)
+
+Keep the title's own graphics settings (`default` in `data\7952987A\settings.ini`, the F10 menu's untested section). Those are the Series X values the game was tuned for. Values above them run paths the console never runs, and they cost GPU time that frame generation needs.
+
+- **Tree quality and imposter quality must stay at `default`.** Above the console's Medium, trees vanish for a moment while their near version loads instead of fading (upstream [#2973](https://github.com/larpcity/larp/issues/2973); reproduced on an RX 9070 XT, gone with the defaults).
+- **`taa = default`.** Under FSR, DLSS and DittoSR the title runs its FidelityFX path instead of its own TAA pass, so the value changes nothing there.
+- **Upscaler:** FSR Quality with sharpening 0.3, or Ultra Quality with 0.2. Native costs about 15–20% of the frame rate for a small gain in sharpness. Sharpening above 0.4 adds halos to power lines and grain to foliage.
+
+Diagnostic switches, off by default:
+
+| Option | Effect |
+| --- | --- |
+| `LARP_DETILE_DEFER=0` | Detiles streamed textures on the placing thread before the title can draw them, instead of on the detile thread. |
+| `LARP_VANISH_LOG=1` | Logs every 5 s the texture slots made null after a release, views resolved to no texture, and textures read with missing levels. |
+
 ## Intel XeSS
 
-Set `LARP_XESS_PATH` to an absolute path to the folder containing Intel's XeSS SDK DLLs. Select **XeSS** as the upscaler in F10, or set `LARP_UPSCALER=xess` before launch. Super Resolution uses `libxess.dll`. If your launcher clears `LARP_*` variables, set these in its configuration block after the reset.
+Put Intel's XeSS SDK DLLs in `bin\xess` or directly beside the executable in `bin`. Set `LARP_XESS_PATH` to override those locations. Select **XeSS** as the upscaler in F10, or set `LARP_UPSCALER=xess` before launch. Super Resolution uses `libxess.dll`. If your launcher clears `LARP_*` variables, set these in its configuration block after the reset.
 
 For XeSS Frame Generation, place `libxess_fg.dll` and `libxell.dll` beside it and set `LARP_XESS_FG=2` before launch. Values 2 through 4 request a multiplier, capped by the device. XeSS FG takes over presentation when its swap chain initializes. It needs an external upscaler dispatch and a HUD-less frame. XeLL handles latency reduction while the Intel swap chain is active. The normal presentation path remains available if initialization fails.
 

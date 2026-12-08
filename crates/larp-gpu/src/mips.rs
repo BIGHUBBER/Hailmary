@@ -2320,7 +2320,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // reserve is given back at every end of the job — its thread's, the
     // send's failure, and the refusals below.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
-    let cap = staged_cap();
+    let cap = if detile_defer_on() { staged_cap() } else { 0 };
     let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
     let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
     if detile_possible && !defer {
@@ -2507,6 +2507,19 @@ const STAGED_BUDGET_MAX: usize = 256 << 20;
 /// free, 8; with none, nothing defers), and a texture bigger than the
 /// cap's room detiles on the placing thread whole ([`staged_fits`]).
 const STAGED_BUDGET_SHARE: u64 = 8;
+
+/// `LARP_DETILE_DEFER` (on; `=0` off): loaded textures detile on the
+/// detile thread ([`send_detile`]). Off, every one detiles on the placing
+/// thread, as before the thread: its bytes are there when the title goes
+/// on to draw it, at the cost of the placing thread's time.
+fn detile_defer_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DETILE_DEFER").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "mips: loaded textures detile on the detile thread (LARP_DETILE_DEFER)");
+        on
+    })
+}
 
 /// The staged budget now: an eighth of the lesser of the host's available
 /// physical RAM and its commit headroom (`crate::host::
