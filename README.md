@@ -23,6 +23,7 @@ The current work is based on the community `larp` codebase and incorporates sele
 - **Build instructions:** [Combined candidate build and test guide](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-test-build.md)
 - **Engineering notes:** [What was ported and why](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-rdna2-combined-port.md)
 - **Changelog:** [Candidate change history](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/CHANGELOG.md)
+- **Release policy:** [Validation checklist and release requirements](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/releases.md)
 
 The candidate layers SousaTrashBin's `v1.2.4-amd-full-3` source delta onto the Hailmary baseline and selectively adds LarpCity's small-copy heap packing feature. It retains Hailmary's 8 GB spare-texture-heap policy, geometry copy-queue ordering change and read-only GPU memory capture tool.
 
