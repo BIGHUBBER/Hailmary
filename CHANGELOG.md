@@ -30,6 +30,10 @@ This file records Hailmary-specific changes and test status. It does not imply t
 - The Cargo build script compiles replacement HLSL with DXC into `target\\shader-replace\\`. Copy that complete directory into the test runtime's `bin\\shader-replace\\`.
 - No ready-to-run binary package has been published for this candidate.
 
+### Correctness caveat
+
+- The packer relies on default D3D12 heap initialization. Microsoft describes default heaps as almost always zeroed, not as an unconditional guarantee; validate this assumption on the target driver/hardware before treating the feature as proven.
+
 ### Validation
 
 - Source integration and review: completed.
