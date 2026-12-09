@@ -27,6 +27,13 @@
 | Intended platform | Native Windows / D3D12 |
 | Release status | Experimental source candidate — not a stable release |
 
+## Documentation
+
+- [Build and test guide](docs/hailmary-test-build.md) — Windows prerequisites, DXC, duplicate-folder setup and A/B procedure.
+- [Engineering port notes](docs/hailmary-rdna2-combined-port.md) — exactly what was imported, retained, and deliberately excluded.
+- [Changelog](CHANGELOG.md) — candidate changes and validation status.
+- [Release status and checklist](docs/releases.md) — requirements before any test package is published.
+
 ## What this candidate combines
 
 ### 1. SousaTrashBin LARP AMD FULL-3
