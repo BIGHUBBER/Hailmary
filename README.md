@@ -6,6 +6,10 @@
 
 > **Project status: experimental.** This repository does not currently publish a verified, ready-to-run binary release. The active combined candidate is still awaiting a Windows build and real-game validation. Do not treat source archives as installable releases.
 
+## Security and downloads
+
+See [Security, file integrity and build provenance](SECURITY.md) for the source-review scope, SHA-256 guidance, SmartScreen explanation and the checks we plan to publish with future binaries.
+
 ## What this project is doing
 
 Hailmary maintains a focused testing branch of the `larp` compatibility layer. The goal is to evaluate upstream GPU, memory, shader and stability improvements against a known baseline, while keeping changes traceable and easy to A/B test.
