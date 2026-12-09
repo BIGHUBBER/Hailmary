@@ -418,6 +418,53 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// Whether small host copies should be packed into 256 KiB heaps.
+///
+/// AMD's native Windows driver may charge each small committed buffer at
+/// 256 KiB minimum. Packing buffers up to 192 KiB into a fresh zeroed heap
+/// avoids that per-buffer allocation waste. This is auto-enabled only for
+/// AMD adapters with an effective DXGI local-memory budget below 10 GiB.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| {
+                packs_on(
+                    crate::host::host().is_some_and(|h| h.is_amd()),
+                    crate::host::on_wine(),
+                    f.budget,
+                )
+            })
+        }),
+    })
+}
+
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < (10 << 30)
+}
+
+#[cfg(test)]
+mod pack_copies_policy_tests {
+    use super::packs_on;
+
+    const TEN_GIB: u64 = 10 << 30;
+
+    #[test]
+    fn packing_is_automatic_only_for_small_native_windows_amd_cards() {
+        assert!(packs_on(true, false, TEN_GIB - 1));
+        assert!(!packs_on(true, false, TEN_GIB));
+        assert!(!packs_on(true, true, TEN_GIB - 1));
+        assert!(!packs_on(false, false, TEN_GIB - 1));
+    }
+}
+
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 

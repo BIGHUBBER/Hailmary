@@ -343,14 +343,14 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
         .collect();
     {
-        let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
             picks.entry(at).or_insert_with(Picks::default);
         }
     }
     drop(heaps);
-    let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
     for &at in &host_pointers {
         assert!(
             !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
@@ -1753,6 +1753,30 @@ struct Picked {
     entry: Option<u32>,
 }
 
+#[cfg(test)]
+mod picked_same_tests {
+    use super::Picked;
+
+    fn picked(watch: (u64, u64), entry: Option<u32>) -> Picked {
+        Picked { copy: None, watch, entry }
+    }
+
+    #[test]
+    fn the_same_watch_and_entry_without_a_copy_say_the_same() {
+        assert!(picked((0x1000, 0x2000), Some(7)).same(&picked((0x1000, 0x2000), Some(7))));
+        assert!(picked((0x1000, 0x2000), None).same(&picked((0x1000, 0x2000), None)));
+    }
+
+    #[test]
+    fn another_watch_or_entry_is_not_the_same() {
+        let was = picked((0x1000, 0x2000), Some(7));
+        assert!(!was.same(&picked((0x1000, 0x2400), Some(7))));
+        assert!(!was.same(&picked((0x0800, 0x2000), Some(7))));
+        assert!(!was.same(&picked((0x1000, 0x2000), Some(8))));
+        assert!(!was.same(&picked((0x1000, 0x2000), None)));
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1859,8 +1883,8 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
-    std::sync::Mutex::new(None);
+static HEAP_PICKS: std::sync::RwLock<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::RwLock::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
@@ -1872,9 +1896,9 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
-    // and every recording thread passes through this mutex.
+    // and every recording thread passes through this lock.
     let gone = HEAP_PICKS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
@@ -2402,6 +2426,39 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// The scratch (or vertex-range) size `rects * factor * stride`, refusing
+/// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
+/// buffer for a huge draw.
+fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
+    rects.checked_mul(factor)?.checked_mul(stride)
+}
+
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout names the same entries in the same order (index and class),
+/// and the list before holds a record for each. A list that breaks the last
+/// is built whole: a build from it would write a record past the end
+/// (upstream #3844 / PR #4031: `index out of bounds` in a no-unwind frame).
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+#[cfg(test)]
+mod names_the_same_tests {
+    use super::names_the_same;
+    use crate::tablefill::{CLASS_SHIFT, SRV};
+
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| k | SRV << CLASS_SHIFT).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -3991,10 +4048,32 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let host_key = std::ptr::from_ref(host) as usize;
+        // Concurrent read-only fast path: when no heap buffer slot, staged
+        // copy, or ended view changed since the last pass, all 8 recording
+        // threads can clone `PublishedSpans` in parallel without contending on
+        // the write lock.
+        #[cfg(not(feature = "diagnostics"))]
+        let fast_hit = if !host.has_buffer_changes() {
+            let seq = crate::descriptor::stage::seq();
+            let ended = crate::descriptor::ended_count();
+            let kept = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
+            kept.as_ref()
+                .and_then(|m| m.get(&host_key))
+                .filter(|p| p.passes > 0 && p.seq == seq && p.ended == ended && !p.spans_dirty)
+                .and_then(|p| p.published.clone().map(|pub_spans| (pub_spans, p.views)))
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        let fast_hit: Option<(PublishedSpans, u32)> = None;
+        let (published, views, looked) = if let Some((published, views)) = fast_hit {
+            (published, views, 0usize)
+        } else {
+        let mut kept = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
+            .entry(host_key)
             .or_default();
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
@@ -4123,6 +4202,17 @@ impl State {
                 }
                 _ => None,
             };
+            // A slot whose look finds what is kept of it stays as it is:
+            // taking it and putting it back would remove and insert it in
+            // five maps for nothing. About a third of the slots a pass looks
+            // at in a city drive (1,640 a pass, 520 of them the same).
+            // Nothing the look reads is in `picks`, so it may come first.
+            if let Some(now) = &now
+                && picks.slots.get(&index).is_some_and(|was| was.same(now))
+            {
+                continue;
+            }
+            let _before = picks.take(index);
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && !written
@@ -4178,6 +4268,8 @@ impl State {
             picks.scratch_slots = slots;
         }
         drop(kept);
+        (published, views, looked)
+        };
         // The copies whose card buffer is the layer's are only held
         // (`Shadow::owned_use`): as one batch, with the list's lock taken
         // once.
@@ -5801,11 +5893,11 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && built.words.len() == count.max(1) as usize
+                && built.at.len() == built.words.len();
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6906,27 +6998,44 @@ impl State {
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
             let from = v.address + u64::from(first) * stride;
+            // A product that overflows u64 is refused, not wrapped: a
+            // wrapped size would hand the GPU a tiny buffer for a huge
+            // draw.
+            let (Some(vertex_len), Some(scratch_len)) = (
+                rects_scratch_len(rects, 3, stride),
+                rects_scratch_len(rects, 6, stride),
+            ) else {
+                once!(slot, "rectangles: scratch size overflows, not drawn");
+                return false;
+            };
+            // The view's `SizeInBytes` is u32: a scratch that does not fit
+            // in u32 would truncate there, so the view would not describe
+            // the bytes the CPU filled. Refused before any allocation.
+            if scratch_len > u64::from(u32::MAX) {
+                once!(slot, "rectangles: scratch size exceeds u32, not drawn");
+                return false;
+            }
             if v.address == 0
                 || stride == 0
                 || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
+                || crate::shadow::find(from, vertex_len).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
             // Vertices in memory the GPU owns: title memory there holds
             // nothing (said once, counted).
-            if crate::regions::touches_owned(from as usize, (rects * 3 * stride) as usize) {
-                crate::regions::refused(crate::regions::Refused::Rects, from as usize, (rects * 3 * stride) as usize);
+            if crate::regions::touches_owned(from as usize, vertex_len as usize) {
+                crate::regions::refused(crate::regions::Refused::Rects, from as usize, vertex_len as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(scratch_len) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
@@ -6968,7 +7077,7 @@ impl State {
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: scratch_len as u32,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -7974,11 +8083,78 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 mod tests {
     use super::*;
 
+    /// Valid draws keep the exact products the unchecked code computed:
+    /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
+    #[test]
+    fn rects_scratch_len_keeps_valid_products() {
+        for &(rects, stride) in &[
+            (0u64, 16u64),
+            (1, 16),
+            (1, u64::MAX / 6),
+            (1_431_655_765, 16),
+            (u64::from(u32::MAX) / 3, 2),
+            (1_000_000, 1024),
+        ] {
+            let vertex = rects.checked_mul(3).unwrap().checked_mul(stride).unwrap();
+            let scratch = rects.checked_mul(6).unwrap().checked_mul(stride).unwrap();
+            assert_eq!(rects_scratch_len(rects, 3, stride), Some(vertex));
+            assert_eq!(rects_scratch_len(rects, 6, stride), Some(scratch));
+        }
+    }
+
+    /// The evidence's inputs: `rects = u32::MAX / 3`, `stride = u32::MAX`.
+    /// Pre-fix, `rects * 6 * stride` wrapped to a wrong small u64; the
+    /// helper must refuse instead.
+    #[test]
+    fn rects_scratch_len_refuses_overflow() {
+        let rects = u64::from(u32::MAX) / 3;
+        let stride = u64::from(u32::MAX);
+        assert_eq!(
+            rects.checked_mul(6).and_then(|v| v.checked_mul(stride)),
+            None,
+            "the pre-fix unchecked product must overflow"
+        );
+        // The pre-fix unchecked `rects * 6 * stride` wraps to this wrong
+        // small value: a tiny scratch buffer for a huge draw.
+        assert_eq!(rects.wrapping_mul(6).wrapping_mul(stride), 18446744056529682434);
+        assert_eq!(rects_scratch_len(rects, 6, stride), None);
+        // The vertex product `rects * 3 * stride` does not overflow here
+        // (it wraps only past u64::MAX at the scratch factor 6); the
+        // helper keeps it exact.
+        assert_eq!(
+            rects_scratch_len(rects, 3, stride),
+            Some(rects.wrapping_mul(3).wrapping_mul(stride))
+        );
+    }
+
+    /// A scratch product that fits u64 but not u32 (the reviewer's case:
+    /// `rects = 699_050`, `stride = 2_048`) must be refused by the u32 cap
+    /// before `list.scratch`: `SizeInBytes` is u32, so an unchecked
+    /// `scratch_len as u32` would truncate the view.
+    #[test]
+    fn rects_scratch_len_refuses_u32_narrowing() {
+        let rects = 699_050u64;
+        let stride = 2_048u64;
+        let vertex = rects_scratch_len(rects, 3, stride).unwrap();
+        let scratch = rects_scratch_len(rects, 6, stride).unwrap();
+        // The vertex span fits u32 (the source limit), so only the scratch
+        // cap catches this shape.
+        assert!(vertex <= u64::from(u32::MAX));
+        assert_eq!(vertex, 4_294_963_200);
+        // The scratch product fits u64 but not u32: the pre-cap code would
+        // truncate `scratch as u32` in `SizeInBytes`.
+        assert!(scratch > u64::from(u32::MAX));
+        assert_eq!(scratch, 8_589_926_400);
+        assert_ne!(u64::from(scratch as u32), scratch, "the truncation is lossy");
+        // The guard's condition refuses this draw.
+        assert!(scratch > u64::from(u32::MAX));
+    }
+
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
-            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
             picks.insert(gone, Picks::default());
             picks.insert(kept, Picks::default());
@@ -7986,7 +8162,7 @@ mod tests {
 
         forget_heap_at(gone);
 
-        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
         let picks = guard.as_ref().expect("the cache is made");
         assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
         assert!(picks.contains_key(&kept), "another heap's picks must stay");

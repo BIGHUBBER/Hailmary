@@ -206,7 +206,7 @@ impl Object {
 
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
-        self.open.load(Relaxed) > 0
+        self.open.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -287,6 +287,8 @@ impl HeapBounds {
 struct ObjectsTable {
     map: BTreeMap<usize, Arc<Object>>,
     heaps: [HeapBounds; 2],
+    /// Reused keys from range removals and replacements.
+    meeting_scratch: Vec<usize>,
     #[cfg(test)]
     boundary_rescans: usize,
 }
@@ -296,6 +298,7 @@ impl ObjectsTable {
         Self {
             map: BTreeMap::new(),
             heaps: [HeapBounds::EMPTY; 2],
+            meeting_scratch: Vec::new(),
             #[cfg(test)]
             boundary_rescans: 0,
         }
@@ -360,11 +363,15 @@ impl ObjectsTable {
 
     fn insert_replacing(&mut self, object: &Arc<Object>) -> (Vec<Arc<Object>>, bool) {
         let end = object.start.saturating_add(object.len);
-        let over: Vec<usize> = meeting(&self.map, object.start, end)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        let mut over = std::mem::take(&mut self.meeting_scratch);
+        over.clear();
+        over.extend(
+            meeting(&self.map, object.start, end)
+                .filter(|o| !Arc::ptr_eq(o, object))
+                .map(|o| o.start),
+        );
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| self.map.remove(&s)).collect();
+        self.meeting_scratch = over;
         if !stale.is_empty() {
             self.note_removed(&stale);
         }
@@ -413,11 +420,15 @@ impl ObjectsTable {
     }
 
     fn remove_meeting(&mut self, start: usize, end: usize) -> Vec<Arc<Object>> {
-        let over: Vec<usize> = meeting(&self.map, start, end).map(|o| o.start).collect();
+        let mut over = std::mem::take(&mut self.meeting_scratch);
+        over.clear();
+        over.extend(meeting(&self.map, start, end).map(|o| o.start));
         if over.is_empty() {
+            self.meeting_scratch = over;
             return Vec::new();
         }
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| self.map.remove(&s)).collect();
+        self.meeting_scratch = over;
         self.note_removed(&stale);
         stale
     }
@@ -912,7 +923,10 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object
+        .open
+        .fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |n| n.checked_sub(1))
+        .is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
@@ -1942,5 +1956,27 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn objects_table_reuses_meeting_scratch_for_removals_and_replacements() {
+        let mut table = ObjectsTable::new();
+        let first = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&first));
+
+        let removed = table.remove_meeting(0x1000, 0x2000);
+        assert_eq!(removed.len(), 1);
+        let capacity = table.meeting_scratch.capacity();
+        assert!(capacity > 0);
+        drop(removed);
+
+        let second = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&second));
+        let replacement = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        let (stale, changed) = table.insert_replacing(&replacement);
+        assert!(changed);
+        assert_eq!(stale.len(), 1);
+        assert!(table.meeting_scratch.capacity() >= capacity);
+        assert!(Arc::ptr_eq(table.map.get(&0x3000).unwrap(), &replacement));
     }
 }
