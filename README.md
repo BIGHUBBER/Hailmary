@@ -20,7 +20,7 @@ The current work is based on the community `larp` codebase and incorporates sele
 - **Candidate branch:** `feat/hailmary-sousa-full3-larpcity13`
 - **Review:** [Draft PR #2](https://github.com/BIGHUBBER/Hailmary/pull/2)
 - **Status:** source integration complete; Windows build, CI and RX 6600 XT gameplay validation still required.
-- **Build instructions:** [Combined candidate build and test guide](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-test-build.md)
+- **Build instructions:** [Complete build and installation guide](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-test-build.md) — clearly separates compiling the source from assembling a complete runtime package.
 - **Engineering notes:** [What was ported and why](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-rdna2-combined-port.md)
 - **Changelog:** [Candidate change history](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/CHANGELOG.md)
 - **Release policy:** [Validation checklist and release requirements](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/releases.md)
