@@ -15783,9 +15783,16 @@ mod meter_tests {
             // frames, as far as the clock's threads counted: none watches
             // (no send in this test, so no card's clock), then one of the
             // two, then both.
+            // This process has no real queue submission. Start from an
+            // inactive clock and emulate Host::card_sent only for the final
+            // interval, when both queue watchers are present.
+            CARD_CLOCK_ACTIVE.store(false, Ordering::Relaxed);
             for queues in [[false, false], [true, false], [false, true], [true, true]] {
                 let _watched = Watched::new(queues);
                 CARD_CLOCK_US[0].fetch_add(250_000, Ordering::Relaxed);
+                if queues == [true, true] {
+                    CARD_CLOCK_ACTIVE.store(true, Ordering::Relaxed);
+                }
                 second(&mut meter, hwnd, 10, Duration::from_secs(5));
             }
         });
@@ -17425,6 +17432,50 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
+    /// counted in `pool` (`crate::hostmem`) until the host destroys it: for
+    /// buffers placed in it by its maker ([`Host::uav_buffer_from`],
+    /// [`Host::owned_title_buffer`]).
+    #[track_caller]
+    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                // The placed UAV buffers in this heap have the same residency
+                // priority as committed copies.
+                crate::residency::set_heap(
+                    &self.device,
+                    &heap,
+                    crate::residency::Priority::Elevated,
+                );
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(
+                    error = ?made.err(),
+                    bytes,
+                    "host buffers: no heap in the card's memory for buffers"
+                );
                 None
             }
         }
