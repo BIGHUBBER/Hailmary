@@ -29,7 +29,7 @@
 
 ## Documentation
 
-- [Build and test guide](docs/hailmary-test-build.md) — Windows prerequisites, DXC, duplicate-folder setup and A/B procedure.
+- [Complete build and installation guide](docs/hailmary-test-build.md) — explains the source ZIP vs FULL runtime package, fresh setup, existing-runtime setup, build outputs, installation, cache behaviour and rollback.
 - [Engineering port notes](docs/hailmary-rdna2-combined-port.md) — exactly what was imported, retained, and deliberately excluded.
 - [Changelog](CHANGELOG.md) — candidate changes and validation status.
 - [Release status and checklist](docs/releases.md) — requirements before any test package is published.
