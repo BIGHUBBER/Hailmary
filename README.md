@@ -20,26 +20,17 @@ The current work is based on the community `larp` codebase and incorporates sele
 - **Candidate branch:** `feat/hailmary-sousa-full3-larpcity13`
 - **Review:** [Draft PR #2](https://github.com/BIGHUBBER/Hailmary/pull/2)
 - **Status:** source integration complete; Windows build, CI and RX 6600 XT gameplay validation still required.
-- **Build instructions:** [Combined candidate build and test guide](docs/hailmary-test-build.md)
-- **Engineering notes:** [What was ported and why](docs/hailmary-rdna2-combined-port.md)
+- **Build instructions:** [Combined candidate build and test guide](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-test-build.md)
+- **Engineering notes:** [What was ported and why](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/docs/hailmary-rdna2-combined-port.md)
+- **Changelog:** [Candidate change history](https://github.com/BIGHUBBER/Hailmary/blob/feat/hailmary-sousa-full3-larpcity13/CHANGELOG.md)
 
 The candidate layers SousaTrashBin's `v1.2.4-amd-full-3` source delta onto the Hailmary baseline and selectively adds LarpCity's small-copy heap packing feature. It retains Hailmary's 8 GB spare-texture-heap policy, geometry copy-queue ordering change and read-only GPU memory capture tool.
-
-## Repository guide
-
-| Document | Purpose |
-|---|---|
-| [Candidate build & test guide](docs/hailmary-test-build.md) | Build prerequisites, DXC, safe duplicate-folder installation, cache behaviour and A/B procedure |
-| [Combined port engineering notes](docs/hailmary-rdna2-combined-port.md) | Source provenance, allocator integration, retained Hailmary changes, trade-offs and validation plan |
-| [Changelog](CHANGELOG.md) | Candidate-level change history and validation status |
-| [Upstream Sousa FULL-3](https://github.com/SousaTrashBin/larp/releases) | Source lineage for the imported FULL-3 delta |
-| [LarpCity copy-packing PR #3169](https://github.com/larpcity/larp/pull/3169) | Upstream proposal and measurements for small-copy packing |
 
 ## Testing policy
 
 Hailmary does not label a change as faster or stable based only on source review or upstream benchmarks. Candidate builds must be compiled, tested on the target hardware, and compared using matched settings and repeatable routes. Results should include native/rendered FPS, frame-generation FPS, frame-time behaviour, memory use, visual quality and crash/stability notes.
 
-Until the candidate clears those checks, keep a known-good build untouched and test from a duplicate runtime folder. See the [test guide](docs/hailmary-test-build.md).
+Until the candidate clears those checks, keep a known-good build untouched and test from a duplicate runtime folder. The build and test guide is linked above.
 
 ## Releases
 
