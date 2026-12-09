@@ -34,6 +34,10 @@
 - [Changelog](CHANGELOG.md) — candidate changes and validation status.
 - [Release status and checklist](docs/releases.md) — requirements before any test package is published.
 
+## Security and file verification
+
+Read [SECURITY.md](SECURITY.md) before distributing or running a candidate build. It records what was source-reviewed, what SHA-256 can prove, why new Windows binaries can trigger SmartScreen, and what provenance evidence should accompany future releases.
+
 ## What this candidate combines
 
 ### 1. SousaTrashBin LARP AMD FULL-3
