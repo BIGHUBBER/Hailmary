@@ -13,7 +13,7 @@ Hailmary-specific `Host::tiles_behind_copies` and the map-only geometry queue or
 ## Imported from LarpCity v1.3.0 AMD
 
 - Adds `copyheaps.rs`: copies up to 192 KiB are packed at 64 KiB offsets into fresh 256 KiB buffer-only heaps (four 64 KiB copies per heap).
-- Each placed resource keeps its heap alive through COM private data until the resource is destroyed. Slots are never reused; a fresh heap provides the zeroed-memory behavior of a committed buffer.
+- Each placed resource keeps its heap alive through COM private data until the resource is destroyed. Slots are not reused. The allocator does not request `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, so it relies on normal default heap initialization. Microsoft describes default heaps as **almost always** zeroed, not as an unconditional guarantee; this remains a correctness assumption that needs validation on the target driver/hardware. See [Microsoft's D3D12 heap flags documentation](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_flags).
 - Automatically enables only for native Windows AMD with effective DXGI local-memory budget under 10 GiB. `LARP_PACK_COPIES=0` disables and `=1` forces it for controlled A/B tests.
 - Owned copies retain Hailmary's existing alias-pool and bounded 16 MiB owned-slab paths first; small-copy packing is the fallback before a committed resource.
 - Uploaded copies use small-copy packing first unless the lookup requires a committed/zeroed resource; Hailmary's optional `LARP_COPY_SLAB` allocator remains the fallback.
