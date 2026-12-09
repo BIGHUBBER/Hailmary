@@ -5,7 +5,7 @@ This file records Hailmary-specific changes and test status. It does not imply t
 ## Unreleased — combined RX 6600 XT candidate
 
 **Candidate:** `feat/hailmary-sousa-full3-larpcity13`  
-**Revision at documentation update:** `f417aad9`  
+**Core source integration commit:** `f417aad9`  
 **Review:** [Draft PR #2](https://github.com/BIGHUBBER/Hailmary/pull/2)  
 **Status:** Experimental source candidate; build and target-hardware validation pending.
 
