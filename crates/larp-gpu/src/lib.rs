@@ -32,6 +32,7 @@ mod hoststall;
 mod sparse;
 pub mod cardmem;
 mod copyslab;
+mod copyheaps;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
