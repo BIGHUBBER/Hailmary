@@ -20,7 +20,7 @@
 | Item | Value |
 |---|---|
 | Branch | `feat/hailmary-sousa-full3-larpcity13` |
-| Current source revision | `f417aad9` |
+| Core source integration commit | `f417aad9` |
 | Base branch | `feat/rx6600xt-optimization` |
 | Draft review | [PR #2](https://github.com/BIGHUBBER/Hailmary/pull/2) |
 | Target hardware | AMD Radeon RX 6600 XT 8 GB (RDNA2) |
