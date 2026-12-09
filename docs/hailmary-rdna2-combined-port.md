@@ -25,6 +25,14 @@ LarpCity's AMD v1.3.0 line contains 129 commits over its v1.2.4 AMD tag and dive
 
 Hailmary's spare texture-heap retention policy is kept. It manages empty texture heaps, not small shadow/host-copy allocations, so it is complementary to the new copy packer rather than an alternative implementation.
 
+## Shader and pipeline cache behaviour
+
+This candidate is a **FULL shader-translator cache change** because Sousa FULL-3 changes `crates/larp-shader/src/emit/lower.rs`, `emit/mod.rs` and `lib.rs`. Those files are included in `larp_shader::sources()`, and `shader_cache::build()` hashes those sources into every shader translation key.
+
+On the first run, after the host device is probed, the existing `translator.stamp` is compared with the new translator digest. A mismatch causes the runtime cache cleaner to preflight its paths and prune old LARP-owned shader cache buckets. Do not manually delete `cache\\`; keep it. The pipeline cache's identity also includes the executable/translator, so old incompatible pipeline blobs are not reused. They are not automatically removed by default, so preserving the cache is safe and avoids unnecessary data loss.
+
+The runtime translates missing game shader containers on first use and creates missing D3D12 pipelines; an empty translation cache is supported. Separately, `apps/larp/build.rs` compiles the project's own replacement HLSL shaders using DXC into `target\\shader-replace\\` when outputs are absent or older than their sources/includes. DXC is taken from `DXC`, the newest Windows SDK under Windows Kits, or `PATH`. For the packaged runtime, copy the complete generated `target\\shader-replace\\` folder into `bin\\shader-replace\\` beside `larp.exe`, so the executable uses the replacements built from this source checkout. If that runtime folder is missing or unreadable, startup refuses the replacement-shader setup rather than running with an incomplete replacement set.
+
 ## Expected impact and caveats
 
 The upstream LarpCity PR measured the change on an RX 6600 XT 8GB and reported roughly 400–450 MB less card memory in use plus improved p10 FPS and p99 frame times in a controlled 10-minute test. These are upstream author's results, not a promise for Hailmary. The optimization primarily reduces AMD committed-buffer allocation waste; it does not increase shader throughput directly.
