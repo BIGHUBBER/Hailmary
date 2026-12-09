@@ -47,6 +47,7 @@ The candidate selectively ports the small-copy packing work from [LarpCity PR #3
 - Packs eligible small buffer copies (up to 192 KiB) into fresh 256 KiB heaps.
 - Uses 64 KiB placement alignment, allowing up to four 64 KiB allocations in one heap.
 - Keeps each heap alive for as long as its placed resources need it.
+- Relies on normal D3D12 default-heap initialization; Microsoft describes heaps as *almost always* zeroed, not absolutely guaranteed. Treat this as a correctness assumption to validate on the target driver/hardware.
 - Auto-enables only on native Windows AMD adapters when the effective DXGI local-memory budget is below 10 GiB.
 - `LARP_PACK_COPIES=0` disables the feature; `LARP_PACK_COPIES=1` forces it for controlled A/B testing.
 - Allocation or placement failure falls back to the existing committed-allocation path.
