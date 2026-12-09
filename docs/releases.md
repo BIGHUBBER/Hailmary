@@ -6,6 +6,10 @@
 
 The active work is on [`feat/hailmary-sousa-full3-larpcity13`](https://github.com/BIGHUBBER/Hailmary/tree/feat/hailmary-sousa-full3-larpcity13), reviewed in [Draft PR #2](https://github.com/BIGHUBBER/Hailmary/pull/2). The branch ZIP is source code for developers/testers; it is not a complete runtime package and should not be presented as a ready-to-run download.
 
+## Security and provenance
+
+Follow the repository's [Security, file integrity and build provenance policy](../SECURITY.md). Publish SHA-256 hashes generated from the final uploaded EXE and package. Clearly distinguish hashes for upstream runtime files from hashes for Hailmary-built files. Where feasible, attach a GitHub artifact attestation tied to the source commit and build workflow; an attestation documents provenance but is not a guarantee that software is secure.
+
 ## Before publishing a test release
 
 - [ ] Windows GitHub Actions checks pass for the exact candidate commit.
