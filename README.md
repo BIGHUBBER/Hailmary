@@ -74,6 +74,10 @@ Sousa FULL-3 changes shader-translator source files that contribute to the trans
 
 The Cargo build script separately compiles the project's replacement HLSL shaders with DXC into `target\\shader-replace\\`. For the test runtime, replace the complete `bin\\shader-replace\\` folder with that generated output. This is separate from the game's runtime shader translation cache.
 
+## Important: source ZIP vs runtime package
+
+The Hailmary source ZIP is **not** a complete playable LARP folder. A fresh setup needs both the Hailmary source (to compile) and the [Sousa FULL-3 Windows FULL runtime package](https://github.com/SousaTrashBin/larp/releases/download/v1.2.4-amd-full-3/larp-v1.2.4-amd-full-3-windows-FULL.zip) (to supply launchers and packaged runtime components). Build Hailmary, then replace the runtime package's larp.exe and complete bin/shader-replace folder with the two outputs from your build. The guide covers first-time setup, existing runtime folders and already-compiled outputs.
+
 ## Build and test
 
 Start with the [candidate build & test guide](docs/hailmary-test-build.md). In brief:
